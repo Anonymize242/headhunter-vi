@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.5.2
+
+- The copy left on the ground really goes away now when a melee weapon comes back to you.
+
+## v0.5.1
+
+- A melee weapon that comes back after you drop or throw it no longer leaves a copy on the ground.
+- Pipes, spades and other things picked up on the spot can be given back as legendary weapons.
+- The legendary weapon has a gold mark on its card in the weapon wheel while you hold it.
+
+## v0.5.0
+
+- **Legendary Weapon**: make the melee weapon in your hand one that always comes back, whether you throw it, drop it or lose it.
+
+## v0.4.0
+
+- Put one gun out of sight: click the left stick on it in the weapon wheel. You go to fists, and it isn't seen on your body until you draw it again. `stow_gun` does it for the gun in hand from a key.
+
 ## v0.3.0
 
 - Hide Guns: guns worn on your body are not seen while your fists are out (or always, or never). They stay on the weapon wheel.

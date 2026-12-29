@@ -25,12 +25,17 @@ A free, open-source [VIper](https://gitlab.com/viper-mods-group/viper) mod for s
 - **Partner protection:** Jason and Lucia are never locked.
 
 **Your weapons**
-- **Get them back:** a thrown weapon stays where it lands, and you pick it up like any other.
+- **Get them back:** pick a thrown weapon up again like any other, or let it come back by itself (below).
+- **Legendary Weapon:** hold a melee weapon and choose this in the menu. Throw it, drop it or lose it, and it is
+  back with you about 4 seconds later. Works with things picked up on the spot too, like a pipe. One for Jason
+  and one for Lucia, remembered after you quit.
+- **Never two of them:** when a weapon comes back by itself, the one left on the ground goes away.
 - **No more dropped bats:** bats, pipes, hammers and machetes are put away when you draw a gun.
 - **Extra weapon slots:** carry more weapons per slot, guns included. Take a second one from your vehicle's
   loadout and you keep the first. A weapon you put away yourself stays away.
 - **Hide Guns:** the guns on your body aren't seen while your fists are out. They stay on the weapon wheel. You
-  can also hide them until you draw them, or turn this off.
+  can also hide them until you draw them, or turn this off. To hide just one gun, click the left stick on it in
+  the weapon wheel.
 
 **Seek**
 - **Finds through walls:** while you use seek (L3 + R3), markers point at things within 60 m. Red is for
@@ -53,13 +58,13 @@ Within 2.5 m, attack is still a normal melee hit.
 
 Everything is in the mod menu: lock range (10 to 40 m), lock cone, throw speed, impact (Auto, Lethal or
 Knockout), camera lock, circle and arc, partner protection, animals, extra slots, weapons to keep equipped,
-keeping melee weapons, hiding guns and the seek markers.
+the Legendary Weapon, keeping melee weapons, hiding guns and the seek markers.
 
 ## Install on LMB
 
 This is the setup the mod was tested on.
 
-1. Download `Headhunter-VI-v0.3.0.zip` from this page's **Releases** and extract it.
+1. Download `Headhunter-VI-v0.5.2.zip` from this page's **Releases** and extract it.
 2. Close the game.
 3. Copy `viper_melee_throw_lock_on.dll` into `%LOCALAPPDATA%\VIper\mods`. Create the folder if it isn't there.
 4. Copy `LMB\lmb_throw_loader.dll` into the `mods` folder of your LMB folder, the one with `larp.exe`.
@@ -75,13 +80,20 @@ To uninstall, close the game and delete the two DLL files.
 **Nothing happens?** Look for `lmb_throw_loader.log` and `viper-melee-throw-lock-on.log` in LMB's `mods`
 folder. If they aren't there, check steps 3 and 4. When you report a problem, attach both.
 
+Windows' Smart App Control can block mods like this one, because the files aren't signed. If it does, the mod doesn't
+start. Windows then shows a notification, or you can look in Windows Security under App & browser control.
+
 ## Known limits
 
-- This is an early version. The seek markers, the animal lock-on and Hide Guns have had little testing.
+- This is an early version. The seek markers, the animal lock-on, hiding one gun and the gold mark on the
+  Legendary Weapon's card in the wheel have had little testing.
 - After you take a weapon from your vehicle, close the wheel for about a second. The one it replaced is only
   equipped again while the wheel is closed.
 - Hide Guns only changes what you see. Police and other people may still react to your weapons.
-- A weapon still on the ground when the game closes is lost.
+- The Legendary Weapon only comes back: its name, damage and looks stay the same. It may also come back in
+  missions that take your weapons away.
+- When a melee weapon comes back by itself, any other one exactly like it within 30 m goes away too.
+- A weapon still on the ground when the game closes is lost, unless it is your Legendary Weapon.
 - Blades, valuables and collectables are recognised by their English names, so some may be missed. If you
   play in another language, set Impact to Lethal or Knockout.
 - The game counts a knockout as a death until the person wakes up.
