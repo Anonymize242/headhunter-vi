@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.6.1
+
+- Guns no longer leave your hand when you aim. The mod marked guns as equipped that the game had no place for. It now only brings back guns the game itself put on your body: two long guns and two sidearms.
+- Guns can be added to the Permanent Loadout. Before, only melee weapons could.
+- Known: Hide Guns doesn't hide the gun's sling yet.
+
+## v0.6.0
+
+- **Permanent Loadout**: hold a weapon you found, guns too, and add it in the mod menu. It stays on your weapon wheel, and comes back if you lose it.
+
 ## v0.5.2
 
 - The copy left on the ground really goes away now when a melee weapon comes back to you.
