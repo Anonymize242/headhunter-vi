@@ -1,0 +1,6 @@
+id = "melee-throw-lock-on"
+dll = "viper_melee_throw_lock_on.dll"
+name = "Headhunter VI"
+description = "Hitman-style throwing for melee weapons. Hold aim with a melee weapon to lock onto the person or animal nearest the centre of the screen: the camera stays on their head until you let go, and a flick of the stick switches target. Attack to throw: the weapon homes in on them. Blades kill and blunt weapons knock out (changeable). Walk over the weapon to take it back. Extra Weapon Slots lets you carry more weapons per slot (every type, melee included), with an optional key to cycle your melee weapons. Menu: camera lock, lock range, lock cone, throw speed, impact, partner protection, marker, extra slots, animals."
+license = "GPL-3.0-or-later"
+abi = 2
