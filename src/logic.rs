@@ -288,6 +288,116 @@ impl Carry {
     }
 }
 
+/// Putting one gun out of sight from the weapon wheel: a click while the wheel is open, on the gun
+/// that is then chosen. Until it is drawn again, it is not seen on the body.
+#[derive(Default)]
+pub struct Stow {
+    open: bool,
+    /// The click was made: the gun chosen as the wheel closes is put away.
+    marked: bool,
+    closed_at: u64,
+    /// What has been in the hand, and since when.
+    held: (Option<u32>, u64),
+    /// Guns out of sight, and when each was put there.
+    away: Vec<(u32, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StowStep {
+    Marked(bool),
+    /// Empty the hands of this gun.
+    PutAway(u32),
+}
+
+impl Stow {
+    /// The gun must have been in the hand this long: the last one may still be there at first.
+    const SETTLE_MS: u64 = 500;
+    const GIVE_UP_MS: u64 = 3000;
+    /// Holstering takes a moment, in which the gun is still in the hand.
+    const HOLSTER_MS: u64 = 2000;
+
+    pub fn update(&mut self, open: bool, click: bool, held: Option<u32>, now: u64) -> Option<StowStep> {
+        if held != self.held.0 {
+            self.held = (held, now);
+        }
+        // One that is drawn again is seen again.
+        self.away.retain(|a| held != Some(a.0) || now.saturating_sub(a.1) < Self::HOLSTER_MS && self.held.1 <= a.1);
+        if open {
+            if !self.open {
+                self.marked = false;
+            }
+            self.open = true;
+            if click {
+                self.marked = !self.marked;
+                return Some(StowStep::Marked(self.marked));
+            }
+            return None;
+        }
+        if core::mem::take(&mut self.open) {
+            self.closed_at = now;
+        }
+        if !self.marked {
+            return None;
+        }
+        if now.saturating_sub(self.closed_at) > Self::GIVE_UP_MS {
+            self.marked = false;
+            return None;
+        }
+        let weapon = held?;
+        if now.saturating_sub(self.closed_at.max(self.held.1)) < Self::SETTLE_MS {
+            return None;
+        }
+        self.marked = false;
+        self.put_away(weapon, now);
+        Some(StowStep::PutAway(weapon))
+    }
+
+    pub fn put_away(&mut self, weapon: u32, now: u64) {
+        self.away.retain(|a| a.0 != weapon);
+        self.away.push((weapon, now));
+    }
+
+    pub fn is_away(&self, weapon: u32) -> bool {
+        self.away.iter().any(|a| a.0 == weapon)
+    }
+}
+
+/// The one melee weapon that always comes back: when to give it again.
+#[derive(Default)]
+pub struct Legend {
+    weapon: u32,
+    missing_since: Option<u64>,
+    tried_at: Option<u64>,
+}
+
+impl Legend {
+    /// Long enough to pick a thrown one up, or for the game to finish what it does with it.
+    pub const RETURN_MS: u64 = 4000;
+    const RETRY_MS: u64 = 5000;
+
+    /// True when it is to be given back now. `busy`: it is in the air, or this isn't the time.
+    pub fn update(&mut self, weapon: u32, has: bool, busy: bool, now: u64) -> bool {
+        if weapon != self.weapon {
+            *self = Legend { weapon, ..Legend::default() };
+        }
+        if has || busy {
+            self.missing_since = None;
+            if has {
+                self.tried_at = None;
+            }
+            return false;
+        }
+        let since = *self.missing_since.get_or_insert(now);
+        if now.saturating_sub(since) < Self::RETURN_MS
+            || self.tried_at.is_some_and(|t| now.saturating_sub(t) < Self::RETRY_MS)
+        {
+            return false;
+        }
+        self.tried_at = Some(now);
+        true
+    }
+}
+
 pub fn hashes(text: &str) -> Vec<u32> {
     text.split_whitespace().filter_map(|h| u32::from_str_radix(h, 16).ok()).collect()
 }
@@ -508,6 +618,71 @@ mod tests {
         }
         assert!(!c.again(7, 10));
         assert!(c.again(7, 10 + Carry::TRIES_MS));
+    }
+
+    #[test]
+    fn a_gun_is_stowed_from_the_wheel() {
+        const PISTOL: u32 = 1;
+        const RIFLE: u32 = 2;
+        let mut s = Stow::default();
+        assert_eq!(s.update(false, true, Some(PISTOL), 0), None, "the click means nothing without the wheel");
+        assert_eq!(s.update(true, false, Some(PISTOL), 1000), None);
+        assert_eq!(s.update(true, true, Some(PISTOL), 1100), Some(StowStep::Marked(true)));
+        // The wheel closes on the rifle; the pistol is in the hand a moment longer.
+        assert_eq!(s.update(false, false, Some(PISTOL), 1200), None);
+        assert_eq!(s.update(false, false, Some(RIFLE), 1500), None);
+        assert_eq!(s.update(false, false, Some(RIFLE), 2000), Some(StowStep::PutAway(RIFLE)));
+        assert_eq!(s.update(false, false, Some(RIFLE), 2100), None);
+        assert!(s.is_away(RIFLE) && !s.is_away(PISTOL));
+        // Empty hands, then the pistol: the rifle stays out of sight until it is drawn.
+        s.update(false, false, None, 2500);
+        s.update(false, false, Some(PISTOL), 3000);
+        assert!(s.is_away(RIFLE));
+        s.update(false, false, Some(RIFLE), 3100);
+        assert!(!s.is_away(RIFLE));
+    }
+
+    #[test]
+    fn a_stow_can_be_taken_back() {
+        let mut s = Stow::default();
+        s.update(true, true, Some(1), 0);
+        assert_eq!(s.update(true, true, Some(1), 100), Some(StowStep::Marked(false)));
+        assert_eq!(s.update(false, false, Some(1), 5000), None);
+        // The fist was chosen: nothing to put away, and the click is forgotten.
+        s.update(true, true, None, 6000);
+        s.update(false, false, None, 6100);
+        s.update(false, false, None, 9500);
+        assert_eq!(s.update(false, false, Some(1), 20_000), None);
+        assert_eq!(s.update(false, false, Some(1), 21_000), None);
+        // A gun that doesn't leave the hand is not hidden for good.
+        s.put_away(1, 22_000);
+        s.update(false, false, Some(1), 22_100);
+        assert!(s.is_away(1));
+        s.update(false, false, Some(1), 24_100);
+        assert!(!s.is_away(1));
+    }
+
+    #[test]
+    fn the_legendary_weapon_comes_back() {
+        const PIPE: u32 = 7;
+        let mut l = Legend::default();
+        assert!(!l.update(PIPE, true, false, 0));
+        // Thrown: nothing happens while it flies, then it has a moment to be picked up.
+        assert!(!l.update(PIPE, false, true, 1000));
+        assert!(!l.update(PIPE, false, false, 2000));
+        assert!(!l.update(PIPE, false, false, 5900));
+        assert!(l.update(PIPE, false, false, 6000));
+        // Refused: tried again later, not all the time.
+        assert!(!l.update(PIPE, false, false, 6250));
+        assert!(l.update(PIPE, false, false, 11_000));
+        assert!(!l.update(PIPE, true, false, 11_250));
+        // Picked up in time: no second one.
+        assert!(!l.update(PIPE, false, false, 20_000));
+        assert!(!l.update(PIPE, true, false, 23_000));
+        assert!(!l.update(PIPE, false, false, 24_100));
+        // Another one is chosen: it starts from the beginning.
+        assert!(!l.update(8, false, false, 40_000));
+        assert!(l.update(8, false, false, 44_000));
     }
 
     #[test]

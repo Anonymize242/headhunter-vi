@@ -49,6 +49,12 @@ const ARC_CLEAR: u32 = 0; // white
 const ARC_BLOCKED: u32 = 2; // amber
 const ARC_MARKS: usize = 40;
 const STYLE_CIRCLE_DOT: i32 = 0;
+const COLOR_LEGEND: i32 = 0xFF_C832; // gold
+/// The corner of the melee card in the weapon wheel, from the middle of a 1080 lines high screen.
+const LEGEND_BADGE: (f32, f32) = (373.0, -62.0);
+const LEGEND_BADGE_RADIUS: i32 = 12;
+/// The wheel button is held this long before the wheel is there.
+const WHEEL_SHOWN_MS: u64 = 250;
 const COLOR_CLEAR: i32 = 0xFF_2A2A; // red
 const COLOR_BLOCKED: i32 = 0xFF_B020; // amber
 /// The circle's radius around a head, in metres, and its limits on a 1080-line screen.
@@ -71,6 +77,7 @@ const EQUIP_RIGHT_HAND: usize = 0x88;
 /// The weapons worn on the body (holster, back, sling): records like the hands', after them.
 const EQUIP_WORN: [usize; 4] = [0xD8, 0x100, 0x128, 0x150];
 const HAND_RECORD_OBJECT: usize = 0x18;
+const HAND_RECORD_WEAPON: usize = 0x28;
 
 /// Where the game puts away what the hands hold: `test byte [weapon data + 0x358], 2; jne drop`.
 /// The rule is set on the big melee weapons (bats, pipes, hammers, machetes...) and on nothing else.
@@ -472,6 +479,13 @@ struct State {
     carry: logic::Carry,
     /// Worn weapons this mod made invisible.
     covered: Vec<ScriptHandle>,
+    /// Guns put out of sight one by one.
+    stow: logic::Stow,
+    stick_was_down: bool,
+    legend: logic::Legend,
+    legend_at: u64,
+    /// The model of each melee weapon that has been in the hand.
+    held_models: Vec<(Weapon, u64)>,
     carry_of: usize,
     rode: bool,
     /// This mod lifted the slot limit, so it puts it back on unload.
@@ -484,6 +498,10 @@ struct State {
     put_away: Option<(Weapon, u64)>,
     dropping: Option<Dropping>,
     reticle: Overlay,
+    /// The gold mark on the legendary weapon's card in the wheel.
+    badge: Overlay,
+    badge_since: Option<u64>,
+    badge_set: bool,
     arc: Overlay,
     /// What the reticle shows now: x, y, radius, colour.
     drawn: Option<(i32, i32, i32, i32)>,
@@ -621,11 +639,12 @@ fn place(prop: &Object<'_>, at: Vec3, axes: Option<[Vec3; 3]>) -> Result<()> {
 
 /// Address and model of the weapon object in the player's right hand.
 fn weapon_in_hand_object(me: &Ped<'_>) -> Option<(usize, Model)> {
-    equipped_object(me, EQUIP_RIGHT_HAND)
+    equipped_object(me, EQUIP_RIGHT_HAND).map(|(object, model, _)| (object, model))
 }
 
-/// The weapon object at a place of the player's body: a hand, or where weapons are worn.
-fn equipped_object(me: &Ped<'_>, place: usize) -> Option<(usize, Model)> {
+/// The weapon object at a place of the player's body (a hand, or where weapons are worn), its model,
+/// and which weapon it is.
+fn equipped_object(me: &Ped<'_>, place: usize) -> Option<(usize, Model, u32)> {
     let ok = |p: usize| (0x10000..0x0000_8000_0000_0000).contains(&p) && p & 7 == 0;
     let ped = me.entity().address();
     if !me.is_alive() || !ok(ped) {
@@ -663,7 +682,7 @@ fn equipped_object(me: &Ped<'_>, place: usize) -> Option<(usize, Model)> {
         }
         let object = slots + engine::rd::<u32>(pool + 8) as usize * slot;
         let model = engine::model_of(object);
-        (model != 0).then(|| (object, Model::from_hash(model)))
+        (model != 0).then(|| (object, Model::from_hash(model), engine::rd::<u32>(record + HAND_RECORD_WEAPON)))
     }
 }
 
@@ -756,6 +775,9 @@ const ITEM_PLACE: usize = 0x40;
 const ITEM_MARK: usize = 0x58;
 const ITEM_OWNER: usize = 0x5C;
 const KEEP_LOADOUT_MS: u64 = 250;
+/// How near a weapon like the one that came back is taken for the one that was dropped.
+const COPY_RADIUS: f32 = 30.0;
+const COPY_DEPTH: f32 = 150.0;
 /// How long a weapon must have been put away before it is equipped again.
 const STOWED_MS: u64 = 600;
 const WHEEL: [Control; 2] = [Control::named("INPUT_OPEN_WHEEL_MENU"), Control::named("INPUT_SELECT_WEAPON")];
@@ -804,6 +826,16 @@ fn keep_key(me: &Ped<'_>) -> Result<String> {
     Ok(format!("keep_equipped_{}", logic::owner_of(me.model()?.hash())))
 }
 
+/// Where the weapon that always comes back is stored, for each character.
+fn legend_key(me: &Ped<'_>) -> Result<String> {
+    Ok(format!("legendary_{}", logic::owner_of(me.model()?.hash())))
+}
+
+fn legend_of(g: &Game<'_>, me: &Ped<'_>) -> Option<Weapon> {
+    let text = g.store().get(&legend_key(me).ok()?)?;
+    logic::hashes(&text).first().map(|&h| Weapon::from_hash(h))
+}
+
 fn kept_equipped(g: &Game<'_>, me: &Ped<'_>) -> Vec<Weapon> {
     let text = keep_key(me).ok().and_then(|k| g.store().get(&k)).unwrap_or_default();
     logic::hashes(&text).into_iter().map(Weapon::from_hash).collect()
@@ -827,7 +859,8 @@ fn carried(me: &Ped<'_>, weapon: Weapon) -> u32 {
 fn return_weapon(g: &Game<'_>, weapon: Weapon) -> Result<()> {
     let me = g.player()?;
     if me.weapon_in_hand()?.is_none() {
-        return me.give_weapon(weapon, 1);
+        // Things picked up on the spot (pipes, spades) are refused with a round in them.
+        return me.give_weapon(weapon, 1).or_else(|_| me.give_weapon(weapon, 0));
     }
     // SAFETY: `player` returned a live ped; the inventory is its own.
     unsafe {
@@ -960,6 +993,11 @@ impl State {
             stowed_since: None,
             carry: logic::Carry::default(),
             covered: Vec::new(),
+            stow: logic::Stow::default(),
+            stick_was_down: false,
+            legend: logic::Legend::default(),
+            legend_at: 0,
+            held_models: Vec::new(),
             carry_of: 0,
             rode: false,
             slots_lifted: false,
@@ -969,6 +1007,9 @@ impl State {
             put_away: None,
             dropping: None,
             reticle: Overlay::new(RETICLE),
+            badge: Overlay::new(RETICLE),
+            badge_since: None,
+            badge_set: false,
             arc: Overlay::new(ARC),
             drawn: None,
             seek_seen: None,
@@ -1069,21 +1110,57 @@ impl State {
         }
     }
 
+    /// The left stick, clicked while the weapon wheel is open, puts the chosen gun out of sight. (The
+    /// right one turns the page of the gun's stats there.)
+    fn stow_from_wheel(&mut self, g: &Game<'_>) {
+        let now = g.now_ms();
+        let Some(me) = g.player().ok().filter(|me| me.is_alive()) else { return };
+        let buttons = pad::read_game_pad(now).buttons;
+        let down = buttons & pad::BTN_LEFT_THUMB != 0 && buttons & pad::BTN_RIGHT_THUMB == 0;
+        let click = down && !core::mem::replace(&mut self.stick_was_down, down);
+        let open = WHEEL.iter().any(|&c| controls::pressed(g, c) || controls::raw_value(g, c) > 0.5);
+        let held = me.weapon_in_hand().ok().flatten();
+        match self.stow.update(open, click, held.map(|w| w.hash()), now) {
+            Some(logic::StowStep::Marked(on)) => {
+                let _ = g.help_text(if on { "Fists: the gun you pick will be hidden." } else { "The gun you pick will be drawn." }, 2500);
+            }
+            Some(logic::StowStep::PutAway(hash)) => self.empty_hands(&me, hash),
+            None => {}
+        }
+    }
+
+    fn empty_hands(&mut self, me: &Ped<'_>, hash: u32) {
+        let name = String::from(self.name_of(Weapon::from_hash(hash)));
+        let done = me.holster_weapon();
+        viper::log!("stow: {name} put out of sight: {done:?}");
+    }
+
+    /// Puts the gun in hand out of sight, for the key.
+    fn stow_held(&mut self, g: &Game<'_>) -> Result<()> {
+        let me = g.player()?;
+        if let Some(w) = me.weapon_in_hand()? {
+            self.stow.put_away(w.hash(), g.now_ms());
+            self.empty_hands(&me, w.hash());
+        }
+        Ok(())
+    }
+
     /// Makes the weapons worn on the body invisible, or shows them again. They stay on the wheel, and
     /// one that is drawn is seen.
     fn cover_guns(&mut self, g: &Game<'_>) {
-        let me = g.player().ok();
-        let hide = me.as_ref().filter(|me| match self.cfg.hide_guns {
+        let me = g.player().ok().filter(|me| me.is_alive());
+        let all = me.as_ref().is_some_and(|me| match self.cfg.hide_guns {
             HIDE_ALWAYS => true,
             HIDE_WITH_FISTS => me.weapon_in_hand().is_ok_and(|w| w.is_none()),
             _ => false,
         });
-        let worn: Vec<ScriptHandle> = hide.map_or_else(Vec::new, |me| {
+        let worn: Vec<ScriptHandle> = me.as_ref().map_or_else(Vec::new, |me| {
             EQUIP_WORN
                 .iter()
                 .filter_map(|&place| equipped_object(me, place))
+                .filter(|&(_, _, weapon)| all || self.stow.is_away(weapon))
                 // SAFETY: a live object, looked up in this same update.
-                .map(|(object, _)| ScriptHandle(unsafe { engine::script_handle(object) }))
+                .map(|(object, ..)| ScriptHandle(unsafe { engine::script_handle(object) }))
                 .collect()
         });
         for h in self.covered.iter().filter(|h| !worn.contains(h)) {
@@ -1112,6 +1189,9 @@ impl State {
             self.lift_slot_limit(g);
         }
         self.keep_loadout(g);
+        self.keep_legend(g);
+        self.mark_legend(g);
+        self.stow_from_wheel(g);
         self.cover_guns(g);
         self.keep_melee(g);
         self.mark_weapons(g);
@@ -1316,6 +1396,140 @@ impl State {
             let done = equip_from_loadout(&me, weapon);
             let name = String::from(self.name_of(weapon));
             self.note(format_args!("keep equipped: {name} {weapon} was put away, equipped again: {done}"));
+            // Dropped, the game leaves it on the ground and still counts it as the player's.
+            if done {
+                self.clear_copies(g, weapon);
+            }
+        }
+    }
+
+    /// Gives the legendary weapon back when it is gone: thrown, dropped, taken or left in a vehicle.
+    fn keep_legend(&mut self, g: &Game<'_>) {
+        let now = g.now_ms();
+        if now < self.legend_at + KEEP_LOADOUT_MS {
+            return;
+        }
+        self.legend_at = now;
+        let Ok(me) = g.player() else { return };
+        if !me.is_alive() {
+            return;
+        }
+        let Some(weapon) = legend_of(g, &me) else { return };
+        let busy = self.thrown.is_some()
+            || self.windup.is_some()
+            || self.leaving.is_some()
+            || self.dropping.is_some()
+            || g.cutscene_active()
+            || !matches!(me.vehicle(), Ok(None))
+            || WHEEL.iter().any(|&c| controls::pressed(g, c) || controls::raw_value(g, c) > 0.5);
+        let items = loadout_items(&me, weapon);
+        // Any item of it counts, wherever the game keeps it: there must never be two.
+        let has = if items.is_empty() {
+            carried(&me, weapon) > 0 || me.has_weapon(weapon) != Ok(false)
+        } else {
+            items.iter().any(|i| i.2)
+        };
+        if !self.legend.update(weapon.hash(), has, busy, now) {
+            return;
+        }
+        let name = String::from(self.name_of(weapon));
+        if !items.is_empty() {
+            let done = equip_from_loadout(&me, weapon);
+            viper::log!("legendary: {name} was put away, equipped again: {done}");
+            return;
+        }
+        let done = return_weapon(g, weapon);
+        viper::log!("legendary: {name} was gone, given back: {done:?}");
+        if done.is_ok() {
+            self.clear_copies(g, weapon);
+        }
+    }
+
+    /// While the weapon wheel is open with the legendary weapon in hand, marks its card in gold.
+    fn mark_legend(&mut self, g: &Game<'_>) {
+        let now = g.now_ms();
+        let open = WHEEL.iter().any(|&c| controls::pressed(g, c) || controls::raw_value(g, c) > 0.5);
+        let held = || {
+            let me = g.player().ok().filter(|me| me.is_alive() && matches!(me.vehicle(), Ok(None)))?;
+            let weapon = me.weapon_in_hand().ok()??;
+            (legend_of(g, &me) == Some(weapon)).then_some(())
+        };
+        if !open || g.cutscene_active() || held().is_none() {
+            self.badge_since = None;
+            self.badge_set = false;
+            self.badge.hide(g);
+            return;
+        }
+        if now.saturating_sub(*self.badge_since.get_or_insert(now)) < WHEEL_SHOWN_MS || self.badge_set {
+            return;
+        }
+        let screen = view_of(g).3;
+        let scale = screen.1 / 1080.0;
+        let Some(movie) = self.badge.show(g) else { return };
+        let args = [
+            MovieArg::Num(f64::from(screen.0 * 0.5 + LEGEND_BADGE.0 * scale)),
+            MovieArg::Num(f64::from(screen.1 * 0.5 + LEGEND_BADGE.1 * scale)),
+            MovieArg::Num(f64::from(scale)),
+            MovieArg::Num(f64::from(LEGEND_BADGE_RADIUS)),
+            MovieArg::Int(STYLE_CIRCLE_DOT),
+            MovieArg::Int(COLOR_LEGEND),
+        ];
+        self.badge_set = movie.call(g, "root.configure", &args).is_ok();
+    }
+
+    /// A weapon that came back by itself still lies where it was dropped or thrown: removes that
+    /// one, so that there is only ever one of it.
+    fn clear_copies(&mut self, g: &Game<'_>, weapon: Weapon) {
+        let mut spare: Vec<ScriptHandle> = Vec::new();
+        self.landed.retain(|l| {
+            if l.weapon == weapon {
+                spare.push(l.prop);
+            }
+            l.weapon != weapon
+        });
+        let model = self.held_models.iter().find(|(w, _)| *w == weapon).map(|&(_, m)| m);
+        let here = g.player().and_then(|me| me.position());
+        if let (Some(model), Ok(here)) = (model, here) {
+            for lying in g.pickups() {
+                // SAFETY: a live object, listed in this same update.
+                let same = unsafe { engine::model_of(lying.entity().address()) } == model;
+                if same && lying.position().is_ok_and(|at| at.distance(here) < COPY_RADIUS) {
+                    spare.extend(lying.handle().ok().filter(|h| !spare.contains(h)));
+                }
+            }
+        }
+        // What somebody holds isn't lying around.
+        let held: Vec<usize> = g.peds().iter().filter_map(|p| Some(weapon_in_hand_object(p)?.0)).collect();
+        let (mut gone, mut failed) = (0, 0);
+        for h in spare {
+            let Some(prop) = object_of(g, h).filter(|o| !held.contains(&o.entity().address())) else { continue };
+            // Only what the mod made can be deleted. The game's own goes out of the world, where the
+            // game clears it away itself.
+            let done = prop.entity().delete().is_ok() || {
+                set_collision(g, h, false);
+                let _ = prop.entity().set_alpha(0);
+                prop.position().and_then(|at| place(&prop, at - Vec3::UP * COPY_DEPTH, None)).is_ok()
+            };
+            if done { gone += 1 } else { failed += 1 }
+        }
+        if gone + failed > 0 {
+            let name = String::from(self.name_of(weapon));
+            viper::log!("{name} came back: {gone} left lying around removed, {failed} couldn't be");
+        }
+    }
+
+    /// Remembers what the melee weapon in the hand looks like, to know it again on the ground.
+    fn learn_model(&mut self, me: &Ped<'_>) {
+        let Ok(Some(weapon)) = me.weapon_in_hand() else { return };
+        if !holds_kind(me, CARRY_KIND_MELEE) {
+            return;
+        }
+        let Some((object, _)) = weapon_in_hand_object(me) else { return };
+        // SAFETY: the object in the hand of a live ped, looked up in this same update.
+        let model = unsafe { engine::model_of(object) };
+        match self.held_models.iter_mut().find(|(w, _)| *w == weapon) {
+            Some(known) => known.1 = model,
+            None => self.held_models.push((weapon, model)),
         }
     }
 
@@ -1360,6 +1574,7 @@ impl State {
 
     /// Logs whether a melee weapon that was put away is still carried.
     fn watch_put_away(&mut self, g: &Game<'_>, me: &Ped<'_>) {
+        self.learn_model(me);
         let now = g.now_ms();
         if let Some((weapon, _)) = self.put_away.filter(|&(_, at)| now.saturating_sub(at) > PUT_AWAY_MS) {
             self.put_away = None;
@@ -2124,6 +2339,7 @@ impl State {
         }
         self.restore_put_away();
         self.reticle.release(g);
+        self.badge.release(g);
         self.arc.release(g);
         self.seek_marks.release(g);
     }
@@ -2133,6 +2349,8 @@ struct Settings {
     state: Shared,
     /// The weapons on the open loadout page.
     stored: Vec<Weapon>,
+    /// The legendary weapon's name, for its row.
+    legend: String,
 }
 
 const PAGE_MAIN: u32 = 0;
@@ -2152,6 +2370,7 @@ const ROW_SEEK: usize = 10;
 const ROW_ANIMALS: usize = 11;
 const ROW_TRUCK: usize = 12;
 const ROW_HIDE: usize = 13;
+const ROW_LEGEND: usize = 14;
 
 impl Settings {
     fn rows(&self) -> Vec<Row> {
@@ -2182,7 +2401,10 @@ impl Settings {
                 .description("Choose several weapons of your vehicle's loadout to carry at once, also in the same slot."),
             Row::action("Hide Guns")
                 .detail(HIDE_GUNS[c.hide_guns])
-                .description("Guns on your body are not seen. Fists Out: while your hands are empty. Always: until you draw them."),
+                .description("Guns on your body are not seen. Fists Out: while your hands are empty. Always: until you draw them. For one gun: click L3 on it in the weapon wheel."),
+            Row::action("Legendary Weapon")
+                .detail(self.legend.clone())
+                .description("Hold a melee weapon and select this: it always comes back to you, thrown, dropped or lost. Select again to undo."),
         ]
     }
 
@@ -2212,6 +2434,31 @@ impl Settings {
         rows
     }
 
+    fn weapon_name(&self, weapon: Weapon) -> String {
+        match self.state.borrow().name_of(weapon) {
+            "" => format!("{weapon}"),
+            name => String::from(name),
+        }
+    }
+
+    fn name_legend(&mut self, g: &Game<'_>) {
+        let weapon = g.player().ok().and_then(|me| legend_of(g, &me));
+        self.legend = weapon.map_or_else(|| String::from("None"), |w| self.weapon_name(w));
+    }
+
+    /// Makes the melee weapon in hand the legendary one, or an ordinary one again.
+    fn choose_legend(&self, g: &Game<'_>) -> Result<()> {
+        let me = g.player()?;
+        let held = me.weapon_in_hand()?.filter(|_| holds_kind(&me, CARRY_KIND_MELEE));
+        let Some(weapon) = held else { return g.notify("Hold the melee weapon you want first.") };
+        let name = self.weapon_name(weapon);
+        let on = legend_of(g, &me) != Some(weapon);
+        let text = if on { logic::hashes_text(&[weapon.hash()]) } else { String::new() };
+        g.store().set(&legend_key(&me)?, &text)?;
+        viper::log!("legendary: {name} {weapon} {on}");
+        g.notify(&if on { format!("{name} is legendary: it always comes back to you.") } else { format!("{name} is an ordinary weapon again.") })
+    }
+
     fn keep_equipped(&self, g: &Game<'_>, weapon: Weapon, on: bool) -> Result<()> {
         let me = g.player()?;
         let mut kept = kept_equipped(g, &me);
@@ -2230,7 +2477,8 @@ impl Settings {
 }
 
 impl MenuHandler for Settings {
-    fn open(&mut self, _: &Game<'_>) -> Result<Page> {
+    fn open(&mut self, g: &Game<'_>) -> Result<Page> {
+        self.name_legend(g);
         Ok(Page::new(PAGE_MAIN, "Headhunter VI", self.rows()))
     }
 
@@ -2251,6 +2499,14 @@ impl MenuHandler for Settings {
                 return Ok(());
             }
             Event::Selected { page: PAGE_TRUCK, .. } => return Ok(()),
+            Event::Selected { page: PAGE_MAIN, row: ROW_LEGEND } => {
+                self.choose_legend(g)?;
+                self.name_legend(g);
+                if let Some(page) = menu.page_mut() {
+                    page.set_rows(self.rows());
+                }
+                return Ok(());
+            }
             _ => {}
         }
         let cfg = {
@@ -2297,7 +2553,7 @@ fn register(m: &mut Mod) {
     m.description("Hitman-style throw lock-on for melee weapons.");
     let state: Shared = Rc::new(RefCell::new(State::new()));
 
-    m.mod_menu(Settings { state: state.clone(), stored: Vec::new() });
+    m.mod_menu(Settings { state: state.clone(), stored: Vec::new(), legend: String::new() });
 
     let st = state.clone();
     m.unbound_action("throw_melee", move |_| {
@@ -2307,6 +2563,9 @@ fn register(m: &mut Mod) {
 
     let st = state.clone();
     m.unbound_action("next_melee", move |g| st.borrow().next_melee(g));
+
+    let st = state.clone();
+    m.unbound_action("stow_gun", move |g| st.borrow_mut().stow_held(g));
 
     let st = state.clone();
     m.on_start(move |g| {
