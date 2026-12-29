@@ -1,5 +1,9 @@
 //! The parts that don't touch the game: picking a target, the throw's path, projecting the marker.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use viper::Vec3;
 
 /// How much distance counts against a target, next to its angle.
@@ -198,6 +202,100 @@ pub fn find_by_name(name: &str) -> Option<Find> {
     }
 }
 
+/// Stores of an inventory: weapons on the player, in their vehicle, and owned for good.
+pub const ON_PLAYER: u32 = 0x1D27_57A5;
+pub const IN_VEHICLE: u32 = 0xB0D7_7466;
+pub const OWNED: u32 = 0x7A78_C04D;
+/// Where a weapon goes when the player takes it out of the vehicle.
+pub const TAKEN: u32 = 0x2AE8_F328;
+/// The mark of an equipped weapon, and of one that was put away, with the character's number.
+pub const EQUIPPED: u32 = 0xC000_0000;
+pub const PUT_AWAY: u32 = 0xC000_0100;
+const LUCIA: u64 = 0x6B13_B6B4_3F95_9856;
+
+/// The number items carry for the character with this model.
+pub fn owner_of(model: u64) -> u32 {
+    if model == LUCIA {
+        2
+    } else {
+        3
+    }
+}
+
+/// Whether an item is equipped; `None` unless it is a loadout weapon of `who`, marked in a way
+/// that is known.
+pub fn equipped(place: u32, mark: u32, owner: u32, who: u32) -> Option<bool> {
+    match (place, mark) {
+        (ON_PLAYER | IN_VEHICLE | TAKEN, m) if m == EQUIPPED | who => Some(true),
+        (ON_PLAYER | IN_VEHICLE | TAKEN, m) if m == PUT_AWAY | who => Some(false),
+        (OWNED, m) if owner == EQUIPPED | who && m == owner => Some(true),
+        (OWNED, 0) if owner == EQUIPPED | who => Some(false),
+        _ => None,
+    }
+}
+
+/// Which weapons the game put away only because the player took another one.
+#[derive(Default)]
+pub struct Carry {
+    /// Equipped when last seen.
+    on: Vec<u32>,
+    /// Loose on the player when last seen.
+    loose: Vec<u32>,
+    /// To be equipped again.
+    want: Vec<u32>,
+    /// Equipped again lately, and when: a weapon the game keeps putting away is given up on.
+    done: Vec<(u32, u64)>,
+}
+
+impl Carry {
+    const TRIES: usize = 4;
+    const TRIES_MS: u64 = 15_000;
+
+    /// Takes in what is equipped, what is put away, and which of those are loose on the player.
+    /// A weapon that was put away as another one was equipped, or while riding, is wanted back; so
+    /// is a loose one first seen put away, as nothing in the game can draw it. One that was put
+    /// away alone was the player's choice.
+    pub fn see(&mut self, on: Vec<u32>, away: &[u32], loose: Vec<u32>, rode: bool) {
+        let swapped = rode || on.iter().any(|w| !self.on.contains(w));
+        for &w in away {
+            let left = self.on.contains(&w) && swapped;
+            let stuck = loose.contains(&w) && !self.loose.contains(&w) && !self.on.contains(&w);
+            if (left || stuck) && !self.want.contains(&w) {
+                self.want.push(w);
+            }
+        }
+        self.want.retain(|w| away.contains(w));
+        self.on = on;
+        self.loose = loose;
+    }
+
+    pub fn wanted(&self) -> &[u32] {
+        &self.want
+    }
+
+    /// Whether to equip this weapon again now; counts the try.
+    pub fn again(&mut self, weapon: u32, now: u64) -> bool {
+        self.done.retain(|d| now.saturating_sub(d.1) < Self::TRIES_MS);
+        self.want.retain(|w| *w != weapon);
+        if self.done.iter().filter(|d| d.0 == weapon).count() >= Self::TRIES {
+            return false;
+        }
+        self.done.push((weapon, now));
+        if !self.on.contains(&weapon) {
+            self.on.push(weapon);
+        }
+        true
+    }
+}
+
+pub fn hashes(text: &str) -> Vec<u32> {
+    text.split_whitespace().filter_map(|h| u32::from_str_radix(h, 16).ok()).collect()
+}
+
+pub fn hashes_text(hashes: &[u32]) -> String {
+    hashes.iter().map(|h| format!("{h:08x}")).collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,5 +457,63 @@ mod tests {
         for n in ["Spring Water", "Shotgun Shells", "Burger", "9mm Rounds", "Watchman's Beer", ""] {
             assert_eq!(find_by_name(n), None, "{n}");
         }
+    }
+
+    #[test]
+    fn loadout_marks_as_seen_in_the_game() {
+        // Swapping the bat for the spade changed exactly these marks.
+        assert_eq!(equipped(IN_VEHICLE, 0xC000_0003, 0, 3), Some(true));
+        assert_eq!(equipped(IN_VEHICLE, 0xC000_0103, 0, 3), Some(false));
+        assert_eq!(equipped(ON_PLAYER, 0xC000_0103, 0, 3), Some(false));
+        assert_eq!(equipped(TAKEN, 0xC000_0003, 0, 3), Some(true));
+        assert_eq!(equipped(OWNED, 0, 0xC000_0003, 3), Some(false));
+        assert_eq!(equipped(OWNED, 0xC000_0003, 0xC000_0003, 3), Some(true));
+        // The other character's, the bare hands, other stores and unknown marks are left alone.
+        assert_eq!(equipped(OWNED, 0, 0xC000_0002, 3), None);
+        assert_eq!(equipped(OWNED, 0, 0, 3), None);
+        assert_eq!(equipped(0xC4DE_1C03, 0xC000_0003, 0, 3), None);
+        assert_eq!(equipped(IN_VEHICLE, 0xC000_0203, 0, 3), None);
+        assert_eq!(equipped(IN_VEHICLE, 0xC000_0103, 0, 2), None);
+    }
+
+    #[test]
+    fn a_swap_keeps_both_weapons() {
+        const BAT: u32 = 1;
+        const SPADE: u32 = 2;
+        const GUN: u32 = 3;
+        let mut c = Carry::default();
+        c.see(vec![BAT, GUN], &[SPADE], vec![BAT], false);
+        assert!(c.wanted().is_empty(), "the spade is in the vehicle by choice");
+        // Taking the spade puts the bat away.
+        c.see(vec![SPADE, GUN], &[BAT], vec![BAT, SPADE], false);
+        assert_eq!(c.wanted(), [BAT]);
+        assert!(c.again(BAT, 0));
+        c.see(vec![SPADE, GUN, BAT], &[], vec![BAT, SPADE], false);
+        assert!(c.wanted().is_empty());
+        // Put away alone: it stays away.
+        c.see(vec![SPADE, GUN], &[BAT], vec![BAT, SPADE], false);
+        assert!(c.wanted().is_empty());
+        // Put away on a ride: it comes back.
+        c.see(vec![GUN], &[BAT, SPADE], vec![BAT, SPADE], true);
+        assert_eq!(c.wanted(), [SPADE]);
+    }
+
+    #[test]
+    fn stuck_weapons_are_freed_but_not_forever() {
+        let mut c = Carry::default();
+        c.see(vec![], &[7, 8], vec![7], false);
+        assert_eq!(c.wanted(), [7]);
+        for n in 0..Carry::TRIES as u64 {
+            assert!(c.again(7, n));
+        }
+        assert!(!c.again(7, 10));
+        assert!(c.again(7, 10 + Carry::TRIES_MS));
+    }
+
+    #[test]
+    fn kept_weapons_survive_being_stored() {
+        let all = [0xA856_495A, 0x44B3_E022, 7];
+        assert_eq!(hashes(&hashes_text(&all)), all);
+        assert!(hashes("").is_empty());
     }
 }

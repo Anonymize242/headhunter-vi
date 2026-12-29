@@ -68,6 +68,8 @@ const EQUIP_COMPONENT_RVA: u32 = 0x050E_1520;
 const EQUIP_COMPONENT_CODE: [u8; 16] =
     [0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3A, 0x81, 0xE1];
 const EQUIP_RIGHT_HAND: usize = 0x88;
+/// The weapons worn on the body (holster, back, sling): records like the hands', after them.
+const EQUIP_WORN: [usize; 4] = [0xD8, 0x100, 0x128, 0x150];
 const HAND_RECORD_OBJECT: usize = 0x18;
 
 /// Where the game puts away what the hands hold: `test byte [weapon data + 0x358], 2; jne drop`.
@@ -189,6 +191,10 @@ const IMPACTS: [&str; 3] = ["Auto", "Lethal", "Knockout"];
 
 type Shared = Rc<RefCell<State>>;
 
+const HIDE_GUNS: [&str; 3] = ["Off", "Fists Out", "Always"];
+const HIDE_WITH_FISTS: usize = 1;
+const HIDE_ALWAYS: usize = 2;
+
 #[derive(Clone, Copy)]
 struct Config {
     enabled: bool,
@@ -203,6 +209,8 @@ struct Config {
     /// Weapons lying around are marked in red while seek is on.
     seek_weapons: bool,
     animals: bool,
+    /// When the guns worn on the body are invisible: an index of [`HIDE_GUNS`].
+    hide_guns: usize,
     range: usize,
     cone: usize,
     speed: usize,
@@ -220,6 +228,7 @@ impl Config {
             keep_melee: true,
             seek_weapons: true,
             animals: true,
+            hide_guns: HIDE_WITH_FISTS,
             range: 2,
             cone: 2,
             speed: 2,
@@ -239,6 +248,7 @@ impl Config {
             keep_melee: flag("keep_melee", d.keep_melee),
             seek_weapons: flag("seek_weapons", d.seek_weapons),
             animals: flag("animals", d.animals),
+            hide_guns: pick("hide_guns", HIDE_GUNS.len(), d.hide_guns),
             range: pick("range", RANGES.len(), d.range),
             cone: pick("cone", CONES.len(), d.cone),
             speed: pick("speed", SPEEDS.len(), d.speed),
@@ -256,6 +266,7 @@ impl Config {
         s.set("keep_melee", self.keep_melee)?;
         s.set("seek_weapons", self.seek_weapons)?;
         s.set("animals", self.animals)?;
+        s.set("hide_guns", self.hide_guns)?;
         s.set("range", self.range)?;
         s.set("cone", self.cone)?;
         s.set("speed", self.speed)?;
@@ -455,6 +466,14 @@ struct State {
     steer_failed: bool,
     /// The slot limit is still to be lifted (at start the player may not be there yet).
     slots_pending: bool,
+    loadout_at: u64,
+    stowed_since: Option<u64>,
+    /// What the player carries, for which ped, and whether they were in a vehicle since.
+    carry: logic::Carry,
+    /// Worn weapons this mod made invisible.
+    covered: Vec<ScriptHandle>,
+    carry_of: usize,
+    rode: bool,
     /// This mod lifted the slot limit, so it puts it back on unload.
     slots_lifted: bool,
     /// Weapons whose drop rule this mod switched off, so it can put it back.
@@ -602,6 +621,11 @@ fn place(prop: &Object<'_>, at: Vec3, axes: Option<[Vec3; 3]>) -> Result<()> {
 
 /// Address and model of the weapon object in the player's right hand.
 fn weapon_in_hand_object(me: &Ped<'_>) -> Option<(usize, Model)> {
+    equipped_object(me, EQUIP_RIGHT_HAND)
+}
+
+/// The weapon object at a place of the player's body: a hand, or where weapons are worn.
+fn equipped_object(me: &Ped<'_>, place: usize) -> Option<(usize, Model)> {
     let ok = |p: usize| (0x10000..0x0000_8000_0000_0000).contains(&p) && p & 7 == 0;
     let ped = me.entity().address();
     if !me.is_alive() || !ok(ped) {
@@ -619,7 +643,7 @@ fn weapon_in_hand_object(me: &Ped<'_>) -> Option<(usize, Model)> {
         if !ok(equip) {
             return None;
         }
-        let record = engine::rd::<usize>(equip + EQUIP_RIGHT_HAND);
+        let record = engine::rd::<usize>(equip + place);
         if !ok(record) {
             return None;
         }
@@ -725,6 +749,64 @@ fn released<'g>(
         let h = o.handle().ok()?;
         (same(&o) && !landed.iter().any(|l| l.prop == h)).then_some((o, h))
     })
+}
+
+/// In an item: which store it belongs to, whether it is equipped, and whose it is.
+const ITEM_PLACE: usize = 0x40;
+const ITEM_MARK: usize = 0x58;
+const ITEM_OWNER: usize = 0x5C;
+const KEEP_LOADOUT_MS: u64 = 250;
+/// How long a weapon must have been put away before it is equipped again.
+const STOWED_MS: u64 = 600;
+const WHEEL: [Control; 2] = [Control::named("INPUT_OPEN_WHEEL_MENU"), Control::named("INPUT_SELECT_WEAPON")];
+
+/// The player's items of this weapon that belong to their loadout, and whether each is equipped.
+fn loadout_items(me: &Ped<'_>, weapon: Weapon) -> Vec<(usize, u32, bool)> {
+    let Some(who) = me.model().ok().filter(|_| me.is_alive()).map(|m| logic::owner_of(m.hash())) else { return Vec::new() };
+    // SAFETY: a live ped, its own inventory and the items in it.
+    unsafe {
+        let inventory = engine::inventory(me.entity().address());
+        if inventory == 0 {
+            return Vec::new();
+        }
+        let mut items: Vec<_> = engine::find_items(inventory, weapon.hash())
+            .into_iter()
+            .filter_map(|i| {
+                let place = engine::rd::<u32>(i + ITEM_PLACE);
+                logic::equipped(place, engine::rd(i + ITEM_MARK), engine::rd(i + ITEM_OWNER), who).map(|on| (i, place, on))
+            })
+            .collect();
+        // A copy on the player goes before the one in the vehicle, as when the player takes it.
+        items.sort_by_key(|i| i.1 == logic::IN_VEHICLE);
+        items
+    }
+}
+
+/// Marks a weapon that was put away as equipped, as the vehicle's loadout does. Returns whether it is.
+fn equip_from_loadout(me: &Ped<'_>, weapon: Weapon) -> bool {
+    let items = loadout_items(me, weapon);
+    if items.iter().any(|i| i.2) {
+        return true;
+    }
+    let (Some(&(item, ..)), Ok(model)) = (items.first(), me.model()) else { return false };
+    // SAFETY: `loadout_items` returns live items of the player, whose mark it knows.
+    unsafe { engine::wr(item + ITEM_MARK, logic::EQUIPPED | logic::owner_of(model.hash())) };
+    true
+}
+
+/// The weapons of the player's loadout, equipped or not.
+fn loadout(me: &Ped<'_>) -> Vec<Weapon> {
+    engine::weapon_items().into_iter().map(|w| Weapon::from_hash(w.hash)).filter(|&w| !loadout_items(me, w).is_empty()).collect()
+}
+
+/// Where the weapons to keep equipped are stored, for each character.
+fn keep_key(me: &Ped<'_>) -> Result<String> {
+    Ok(format!("keep_equipped_{}", logic::owner_of(me.model()?.hash())))
+}
+
+fn kept_equipped(g: &Game<'_>, me: &Ped<'_>) -> Vec<Weapon> {
+    let text = keep_key(me).ok().and_then(|k| g.store().get(&k)).unwrap_or_default();
+    logic::hashes(&text).into_iter().map(Weapon::from_hash).collect()
 }
 
 /// How many of a weapon the player carries.
@@ -874,6 +956,12 @@ impl State {
             steer_stuck: 0,
             steer_failed: false,
             slots_pending: false,
+            loadout_at: 0,
+            stowed_since: None,
+            carry: logic::Carry::default(),
+            covered: Vec::new(),
+            carry_of: 0,
+            rode: false,
             slots_lifted: false,
             kept: Vec::new(),
             kept_at: 0,
@@ -981,6 +1069,35 @@ impl State {
         }
     }
 
+    /// Makes the weapons worn on the body invisible, or shows them again. They stay on the wheel, and
+    /// one that is drawn is seen.
+    fn cover_guns(&mut self, g: &Game<'_>) {
+        let me = g.player().ok();
+        let hide = me.as_ref().filter(|me| match self.cfg.hide_guns {
+            HIDE_ALWAYS => true,
+            HIDE_WITH_FISTS => me.weapon_in_hand().is_ok_and(|w| w.is_none()),
+            _ => false,
+        });
+        let worn: Vec<ScriptHandle> = hide.map_or_else(Vec::new, |me| {
+            EQUIP_WORN
+                .iter()
+                .filter_map(|&place| equipped_object(me, place))
+                // SAFETY: a live object, looked up in this same update.
+                .map(|(object, _)| ScriptHandle(unsafe { engine::script_handle(object) }))
+                .collect()
+        });
+        for h in self.covered.iter().filter(|h| !worn.contains(h)) {
+            if let Some(o) = object_of(g, *h) {
+                let _ = o.entity().reset_alpha();
+            }
+        }
+        for h in worn.iter().filter(|h| !self.covered.contains(h)) {
+            let done = object_of(g, *h).map(|o| o.entity().set_alpha(0));
+            viper::log!("hide guns: worn weapon hidden: {done:?}");
+        }
+        self.covered = worn;
+    }
+
     fn name_of(&self, weapon: Weapon) -> &str {
         self.weapons.iter().find(|w| w.weapon == weapon).map_or("", |w| &w.name)
     }
@@ -994,6 +1111,8 @@ impl State {
         if self.slots_pending {
             self.lift_slot_limit(g);
         }
+        self.keep_loadout(g);
+        self.cover_guns(g);
         self.keep_melee(g);
         self.mark_weapons(g);
 
@@ -1132,6 +1251,72 @@ impl State {
         g.player()?.set_weapon_slot_limit(true)?;
         self.slots_lifted = false;
         Ok(())
+    }
+
+    /// Equips weapons again that the game put away for another one, and those chosen in the menu.
+    fn keep_loadout(&mut self, g: &Game<'_>) {
+        let now = g.now_ms();
+        if !self.cfg.extra_slots || now < self.loadout_at + KEEP_LOADOUT_MS {
+            return;
+        }
+        self.loadout_at = now;
+        let Ok(me) = g.player() else { return };
+        if !me.is_alive() {
+            return;
+        }
+        // Another ped (a loaded save, the other character) has weapons of its own.
+        let ped = me.entity().address();
+        if ped != self.carry_of {
+            self.carry_of = ped;
+            self.carry = logic::Carry::default();
+            self.stowed_since = None;
+        }
+        if !matches!(me.vehicle(), Ok(None)) {
+            self.rode = true;
+            self.stowed_since = None;
+            return;
+        }
+        // A weapon in the air is neither put away nor carried.
+        if self.thrown.is_some() || self.windup.is_some() || self.leaving.is_some() || self.dropping.is_some() {
+            return;
+        }
+        let (mut on, mut away, mut loose) = (Vec::new(), Vec::new(), Vec::new());
+        for hash in engine::weapon_items().into_iter().map(|w| w.hash) {
+            let items = loadout_items(&me, Weapon::from_hash(hash));
+            if items.is_empty() {
+                continue;
+            }
+            if items.iter().any(|i| i.2) { on.push(hash) } else { away.push(hash) }
+            if items.iter().any(|i| i.1 == logic::ON_PLAYER) {
+                loose.push(hash);
+            }
+        }
+        let rode = core::mem::take(&mut self.rode);
+        self.carry.see(on, &away, loose, rode);
+        let mut back = self.carry.wanted().to_vec();
+        for w in kept_equipped(g, &me).into_iter().map(|w| w.hash()) {
+            if away.contains(&w) && !back.contains(&w) {
+                back.push(w);
+            }
+        }
+        let choosing = WHEEL.iter().any(|&c| controls::pressed(g, c) || controls::raw_value(g, c) > 0.5);
+        if back.is_empty() || choosing {
+            self.stowed_since = None;
+            return;
+        }
+        if now.saturating_sub(*self.stowed_since.get_or_insert(now)) < STOWED_MS {
+            return;
+        }
+        self.stowed_since = None;
+        for hash in back {
+            if !self.carry.again(hash, now) {
+                continue;
+            }
+            let weapon = Weapon::from_hash(hash);
+            let done = equip_from_loadout(&me, weapon);
+            let name = String::from(self.name_of(weapon));
+            self.note(format_args!("keep equipped: {name} {weapon} was put away, equipped again: {done}"));
+        }
     }
 
     /// Has the game put big melee weapons away instead of dropping them when another weapon is
@@ -1927,6 +2112,11 @@ impl State {
             }
         }
         self.unhide(g);
+        for h in core::mem::take(&mut self.covered) {
+            if let Some(o) = object_of(g, h) {
+                let _ = o.entity().reset_alpha();
+            }
+        }
         if self.slots_lifted {
             if let Err(e) = self.restore_slot_limit(g) {
                 viper::log!("couldn't put the weapon slot limit back: {e}");
@@ -1939,7 +2129,14 @@ impl State {
     }
 }
 
-struct Settings(Shared);
+struct Settings {
+    state: Shared,
+    /// The weapons on the open loadout page.
+    stored: Vec<Weapon>,
+}
+
+const PAGE_MAIN: u32 = 0;
+const PAGE_TRUCK: u32 = 1;
 
 const ROW_ENABLED: usize = 0;
 const ROW_RANGE: usize = 1;
@@ -1953,10 +2150,12 @@ const ROW_CAMERA: usize = 8;
 const ROW_KEEP: usize = 9;
 const ROW_SEEK: usize = 10;
 const ROW_ANIMALS: usize = 11;
+const ROW_TRUCK: usize = 12;
+const ROW_HIDE: usize = 13;
 
 impl Settings {
     fn rows(&self) -> Vec<Row> {
-        let c = self.0.borrow().cfg;
+        let c = self.state.borrow().cfg;
         let range: String = format!("{:.0} m", RANGES[c.range]);
         alloc::vec![
             Row::toggle("Throw Lock-On", c.enabled).description("Aim with a melee weapon to lock on, attack to throw it."),
@@ -1979,18 +2178,83 @@ impl Settings {
                 .description("While you use seek, markers show through walls: red for weapons, amber for cash and valuables, blue for collectables."),
             Row::toggle("Lock Onto Animals", c.animals)
                 .description("Animals can be locked and thrown at like people. A hit always kills them."),
+            Row::submenu("Keep Equipped")
+                .description("Choose several weapons of your vehicle's loadout to carry at once, also in the same slot."),
+            Row::action("Hide Guns")
+                .detail(HIDE_GUNS[c.hide_guns])
+                .description("Guns on your body are not seen. Fists Out: while your hands are empty. Always: until you draw them."),
         ]
+    }
+
+    /// The player's loadout, with a switch for each weapon.
+    fn truck_page(&mut self, g: &Game<'_>) -> Result<Page> {
+        let me = g.player()?;
+        self.stored = loadout(&me);
+        Ok(Page::new(PAGE_TRUCK, "Keep Equipped", self.truck_rows(&kept_equipped(g, &me))))
+    }
+
+    fn truck_rows(&self, kept: &[Weapon]) -> Vec<Row> {
+        let st = self.state.borrow();
+        let mut rows: Vec<Row> = self
+            .stored
+            .iter()
+            .map(|&w| {
+                let name = match st.name_of(w) {
+                    "" => format!("{w}"),
+                    name => String::from(name),
+                };
+                Row::toggle(name, kept.contains(&w)).description("On: stays on your weapon wheel, whatever else you equip.")
+            })
+            .collect();
+        if rows.is_empty() {
+            rows.push(Row::action("Your loadout is empty"));
+        }
+        rows
+    }
+
+    fn keep_equipped(&self, g: &Game<'_>, weapon: Weapon, on: bool) -> Result<()> {
+        let me = g.player()?;
+        let mut kept = kept_equipped(g, &me);
+        kept.retain(|&w| w != weapon);
+        if on {
+            kept.push(weapon);
+        }
+        let hashes: Vec<u32> = kept.iter().map(|w| w.hash()).collect();
+        g.store().set(&keep_key(&me)?, &logic::hashes_text(&hashes))?;
+        viper::log!("keep equipped: {weapon} {on}, {} in all", kept.len());
+        if on && !self.state.borrow().cfg.extra_slots {
+            return g.notify("Turn on Extra Weapon Slots as well.");
+        }
+        Ok(())
     }
 }
 
 impl MenuHandler for Settings {
     fn open(&mut self, _: &Game<'_>) -> Result<Page> {
-        Ok(Page::new(0, "Headhunter VI", self.rows()))
+        Ok(Page::new(PAGE_MAIN, "Headhunter VI", self.rows()))
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
+        match event {
+            Event::Selected { page: PAGE_MAIN, row: ROW_TRUCK } => {
+                let page = self.truck_page(g)?;
+                menu.push(page);
+                return Ok(());
+            }
+            Event::Toggled { page: PAGE_TRUCK, row, on } => {
+                let Some(&weapon) = self.stored.get(row) else { return Ok(()) };
+                self.keep_equipped(g, weapon, on)?;
+                let rows = self.truck_rows(&kept_equipped(g, &*g.player()?));
+                if let Some(page) = menu.page_mut() {
+                    page.set_rows(rows);
+                }
+                return Ok(());
+            }
+            Event::Selected { page: PAGE_TRUCK, .. } => return Ok(()),
+            _ => {}
+        }
         let cfg = {
-            let mut st = self.0.borrow_mut();
+            let mut st = self.state.borrow_mut();
             let c = &mut st.cfg;
             match event {
                 Event::Toggled { row: ROW_ENABLED, on, .. } => c.enabled = on,
@@ -2001,6 +2265,7 @@ impl MenuHandler for Settings {
                 Event::Toggled { row: ROW_KEEP, on, .. } => c.keep_melee = on,
                 Event::Toggled { row: ROW_SEEK, on, .. } => c.seek_weapons = on,
                 Event::Toggled { row: ROW_ANIMALS, on, .. } => c.animals = on,
+                Event::Selected { row: ROW_HIDE, .. } => c.hide_guns = (c.hide_guns + 1) % HIDE_GUNS.len(),
                 Event::Selected { row: ROW_RANGE, .. } => c.range = (c.range + 1) % RANGES.len(),
                 Event::Selected { row: ROW_CONE, .. } => c.cone = (c.cone + 1) % CONES.len(),
                 Event::Selected { row: ROW_SPEED, .. } => c.speed = (c.speed + 1) % SPEEDS.len(),
@@ -2014,7 +2279,7 @@ impl MenuHandler for Settings {
         }
         cfg.save(g)?;
         if let Event::Toggled { row: ROW_SLOTS, on, .. } = event {
-            let mut st = self.0.borrow_mut();
+            let mut st = self.state.borrow_mut();
             if on {
                 st.slots_pending = true;
             } else {
@@ -2022,7 +2287,7 @@ impl MenuHandler for Settings {
             }
         }
         if let Event::Toggled { row: ROW_KEEP, on: false, .. } = event {
-            self.0.borrow_mut().restore_put_away();
+            self.state.borrow_mut().restore_put_away();
         }
         Ok(())
     }
@@ -2032,7 +2297,7 @@ fn register(m: &mut Mod) {
     m.description("Hitman-style throw lock-on for melee weapons.");
     let state: Shared = Rc::new(RefCell::new(State::new()));
 
-    m.mod_menu(Settings(state.clone()));
+    m.mod_menu(Settings { state: state.clone(), stored: Vec::new() });
 
     let st = state.clone();
     m.unbound_action("throw_melee", move |_| {
