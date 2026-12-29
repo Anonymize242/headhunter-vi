@@ -27,7 +27,10 @@ A free, open-source [VIper](https://gitlab.com/viper-mods-group/viper) mod for s
 **Your weapons**
 - **Get them back:** a thrown weapon stays where it lands, and you pick it up like any other.
 - **No more dropped bats:** bats, pipes, hammers and machetes are put away when you draw a gun.
-- **Extra weapon slots:** carry more weapons per slot, guns included.
+- **Extra weapon slots:** carry more weapons per slot, guns included. Take a second one from your vehicle's
+  loadout and you keep the first. A weapon you put away yourself stays away.
+- **Hide Guns:** the guns on your body aren't seen while your fists are out. They stay on the weapon wheel. You
+  can also hide them until you draw them, or turn this off.
 
 **Seek**
 - **Finds through walls:** while you use seek (L3 + R3), markers point at things within 60 m. Red is for
@@ -49,14 +52,14 @@ Within 2.5 m, attack is still a normal melee hit.
 ## Settings
 
 Everything is in the mod menu: lock range (10 to 40 m), lock cone, throw speed, impact (Auto, Lethal or
-Knockout), camera lock, circle and arc, partner protection, animals, extra slots, keeping melee weapons and
-the seek markers.
+Knockout), camera lock, circle and arc, partner protection, animals, extra slots, weapons to keep equipped,
+keeping melee weapons, hiding guns and the seek markers.
 
 ## Install on LMB
 
 This is the setup the mod was tested on.
 
-1. Download `Headhunter-VI-v0.1.0.zip` from this page's **Releases** and extract it.
+1. Download `Headhunter-VI-v0.3.0.zip` from this page's **Releases** and extract it.
 2. Close the game.
 3. Copy `viper_melee_throw_lock_on.dll` into `%LOCALAPPDATA%\VIper\mods`. Create the folder if it isn't there.
 4. Copy `LMB\lmb_throw_loader.dll` into the `mods` folder of your LMB folder, the one with `larp.exe`.
@@ -74,7 +77,10 @@ folder. If they aren't there, check steps 3 and 4. When you report a problem, at
 
 ## Known limits
 
-- This is a first version. The seek markers and the animal lock-on are new and have had little testing.
+- This is an early version. The seek markers, the animal lock-on and Hide Guns have had little testing.
+- After you take a weapon from your vehicle, close the wheel for about a second. The one it replaced is only
+  equipped again while the wheel is closed.
+- Hide Guns only changes what you see. Police and other people may still react to your weapons.
 - A weapon still on the ground when the game closes is lost.
 - Blades, valuables and collectables are recognised by their English names, so some may be missed. If you
   play in another language, set Impact to Lethal or Knockout.

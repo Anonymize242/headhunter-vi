@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.3.0
+
+- Hide Guns: guns worn on your body are not seen while your fists are out (or always, or never). They stay on the weapon wheel.
+- Weapons taken out of the vehicle count as equipped, so a swap is noticed.
+
+## v0.2.1
+
+- Taking a weapon from the vehicle no longer puts away the one you had in that slot: you carry both. One you put away yourself stays away.
+- Weapons stuck on you as put away can be drawn again.
+
+## v0.2.0
+
+- Keep Equipped in the mod menu: choose several weapons of the vehicle's loadout to carry at once, also in the same slot.
+
 ## v0.1.0
 
 - Animals can be locked and thrown at too (can be turned off); a hit always kills them.
