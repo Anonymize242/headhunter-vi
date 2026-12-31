@@ -1,5 +1,5 @@
 //! Runs against LMB's own `larp.exe`, mapped but never started. LARP_EXE names the file,
-//! MOD_DLL and MOD_DLL_2 the mods.
+//! MOD_DLL and MOD_DLL_2 to MOD_DLL_5 the mods.
 use lmb_throw_loader::{install, Image};
 use std::os::windows::ffi::OsStrExt;
 use viper_layout::{game, link_offsets as lo, IMPORTS};
@@ -39,11 +39,11 @@ extern "system" fn on_exception(p: *const [usize; 2]) -> i32 {
 }
 
 #[test]
-fn hooks_the_relocated_game_and_both_mods_register() {
+fn hooks_the_relocated_game_and_all_mods_register() {
     let exe: Vec<u16> = std::env::var_os("LARP_EXE").unwrap().encode_wide().chain([0]).collect();
     let dll = |n: &str| std::path::PathBuf::from(std::env::var_os(n).unwrap());
     let missing = std::env::temp_dir().join("no-such-mod.dll");
-    let paths = [dll("MOD_DLL"), missing, dll("MOD_DLL_2")];
+    let paths = [dll("MOD_DLL"), missing, dll("MOD_DLL_2"), dll("MOD_DLL_3"), dll("MOD_DLL_4"), dll("MOD_DLL_5")];
     unsafe {
         // DONT_RESOLVE_DLL_REFERENCES: map and relocate only.
         let image = Image::at(LoadLibraryExW(exe.as_ptr(), 0, 1)).expect("mapped");
@@ -54,7 +54,7 @@ fn hooks_the_relocated_game_and_both_mods_register() {
         println!("replaced: {:?}", image.changed_sites());
         let i = install(&image, &paths).unwrap();
         assert!(i.mods[1].is_err(), "a mod that isn't there is left out");
-        let modules = [*i.mods[0].as_ref().unwrap(), *i.mods[2].as_ref().unwrap()];
+        let modules = [0, 2, 3, 4, 5].map(|n| *i.mods[n].as_ref().unwrap());
         MODULE.store(modules[1], std::sync::atomic::Ordering::Relaxed);
         println!("installed; mod at {:#x}", modules[0]);
         let site = game::SUPPORTED.input_dispatch.site;
@@ -69,9 +69,11 @@ fn hooks_the_relocated_game_and_both_mods_register() {
         assert_eq!(usize::from_le_bytes(stub_bytes[14..22].try_into().unwrap()), entry);
         let links = modules.map(|m| GetProcAddress(m, b"VIPER_LINK\0".as_ptr()));
         let resumes = links.map(|l| *((l + lo::HOOK_RESUME) as *const usize));
-        assert_eq!(resumes[0], GetProcAddress(modules[1], b"viper_input_hook\0".as_ptr()), "the first goes on to the second");
-        assert_eq!(links.map(|l| *((l + lo::MODS) as *const u32)), [2 << 16, 2 << 16 | 1]);
-        let resume = resumes[1];
+        for n in 0..4 {
+            assert_eq!(resumes[n], GetProcAddress(modules[n + 1], b"viper_input_hook\0".as_ptr()), "each goes on to the next");
+        }
+        assert_eq!(links.map(|l| *((l + lo::MODS) as *const u32)), [5 << 16, 5 << 16 | 1, 5 << 16 | 2, 5 << 16 | 3, 5 << 16 | 4]);
+        let resume = resumes[4];
         let tramp = std::slice::from_raw_parts(resume as *const u8, 21);
         assert_eq!(tramp[..7], site.bytes[..7]);
         assert_eq!(usize::from_le_bytes(tramp[13..21].try_into().unwrap()), target + 7);
@@ -116,5 +118,18 @@ fn hooks_the_relocated_game_and_both_mods_register() {
             early();
         }
         println!("registered");
+        // The game has these; VIper looks for them before it changes anything in the game.
+        for d in [c"user32.dll", c"xinput1_4.dll"] {
+            assert_ne!(LoadLibraryA(d.as_ptr().cast()), 0);
+        }
+        for m in modules {
+            // Only in a Phone Dialer built with its `selftest` feature.
+            let f = GetProcAddress(m, b"dialer_selftest\0".as_ptr());
+            if f != 0 {
+                let run: extern "C" fn() -> u32 = std::mem::transmute(f);
+                assert_eq!(run(), 0, "the step that went wrong");
+                println!("the dial pad works");
+            }
+        }
     }
 }
