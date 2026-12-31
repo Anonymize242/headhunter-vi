@@ -13,7 +13,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use viper_layout::{game, link_offsets as lo, HookKind, ABI_VERSION, HOOK_EXPORT, IMPORTS, LINK_EXPORT, LINK_MAGIC};
 
 /// Those that are installed are started, each on its own: one that fails doesn't stop the others.
-const MOD_FILES: [&str; 2] = ["viper_melee_throw_lock_on.dll", "viper_save_now.dll"];
+const MOD_FILES: [&str; 5] = [
+    "viper_melee_throw_lock_on.dll",
+    "viper_save_now.dll",
+    "viper_outfit_swap.dll",
+    "viper_phone_dialer.dll",
+    "viper_call_vehicle.dll",
+];
 const PAGE: usize = 0x1000;
 /// Where the copied prologue starts in the stub page.
 const TRAMPOLINE: usize = 0x40;
