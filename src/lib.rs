@@ -11,6 +11,7 @@
 extern crate alloc;
 
 mod logic;
+mod wheel;
 
 use alloc::format;
 use alloc::rc::Rc;
@@ -39,15 +40,10 @@ viper::register!(register);
 /// The reticle movie of VIper's `driveby-any-weapon` example.
 /// `root.configure(x, y, scale, radius, style, colour)`.
 static RETICLE: &[u8] = include_bytes!("../movie/reticle.gfx");
-/// VIper's `enemy-marker` movie with its red kind made white.
+/// VIper's `enemy-marker` movie: its colours are those of [`Find`].
 /// `root.setFrame("kind,x,y,scale%;...")`, up to 48 marks.
-static ARC: &[u8] = include_bytes!("../movie/arc.gfx");
-/// VIper's `enemy-marker` movie as it is: its colours are those of [`Find`].
 static WEAPONS: &[u8] = include_bytes!("../movie/weapons.gfx");
 const WEAPON_MARKS: usize = 48;
-const ARC_CLEAR: u32 = 0; // white
-const ARC_BLOCKED: u32 = 2; // amber
-const ARC_MARKS: usize = 40;
 const STYLE_CIRCLE_DOT: i32 = 0;
 const COLOR_LEGEND: i32 = 0xFF_C832; // gold
 /// The corner of the melee card in the weapon wheel, from the middle of a 1080 lines high screen.
@@ -76,7 +72,11 @@ const EQUIP_COMPONENT_CODE: [u8; 16] =
 const EQUIP_RIGHT_HAND: usize = 0x88;
 /// The weapons worn on the body (holster, back, sling): records like the hands', after them.
 const EQUIP_WORN: [usize; 4] = [0xD8, 0x100, 0x128, 0x150];
+/// The third of them is no place on the body: the long gun there is carried in the left hand.
+const EQUIP_LEFT_HAND: usize = EQUIP_WORN[2];
 const HAND_RECORD_OBJECT: usize = 0x18;
+/// In a model's archetype: the corners of its bounding box, 16 bytes apart.
+const ARCHETYPE_BOX: usize = 0x30;
 const HAND_RECORD_WEAPON: usize = 0x28;
 
 /// Where the game puts away what the hands hold: `test byte [weapon data + 0x358], 2; jne drop`.
@@ -126,13 +126,17 @@ const TRIGGER_DOWN: u8 = 60;
 const MIN_RANGE: f32 = 2.5;
 /// From the press to the weapon leaving the hand.
 const RELEASE_MS: u64 = 30;
-/// The game's own throw, animation included, gets this long to let go of the weapon. After that the
-/// mod throws it itself.
-const GAME_THROW_MS: u64 = 900;
+/// The game's own throw, animation included, gets this long to let go of the weapon once the button is
+/// up, and this long altogether.
+const GAME_THROW_MS: u64 = 1200;
+const GAME_THROW_MOST_MS: u64 = 6000;
 /// How near the hand the weapon must be when it has just left it.
 const RELEASED_RADIUS: f32 = 6.0;
 /// A press this long before the lock is ready still throws.
 const PRESS_KEPT_MS: u64 = 300;
+/// How long the game sees the attack button held for a throw. While it is held the game keeps aiming,
+/// with a line of its own on the screen from about 200 ms on; it throws when the button is let go.
+const TAP_MS: u64 = 90;
 /// The circle closes in on a new target for this long.
 const CLOSE_IN_MS: f32 = 70.0;
 const SCAN_MS: u64 = 50;
@@ -143,7 +147,7 @@ const KEEP_EVERY_MS: u64 = 1000;
 /// How long after a melee weapon was put away the log says whether it is still carried.
 const PUT_AWAY_MS: u64 = 2000;
 /// Lines about locks and throws written to the log per session.
-const NOTES: u32 = 400;
+const NOTES: u32 = 2_000;
 /// A locked target may go this much beyond the lock range, and be out of sight this long.
 const KEEP_RANGE: f32 = 1.25;
 const LOST_MS: u64 = 350;
@@ -199,6 +203,13 @@ const IMPACTS: [&str; 3] = ["Auto", "Lethal", "Knockout"];
 type Shared = Rc<RefCell<State>>;
 
 const HIDE_GUNS: [&str; 3] = ["Off", "Fists Out", "Always"];
+/// How long after taking a gun off the body it is looked for.
+const BARE_CHECK_MS: u64 = 1_500;
+/// How far the middle of a vehicle is at most from someone at its loadout.
+const AT_VEHICLE_M: f32 = 5.0;
+/// How long after the wheel closes a gun can still be on its way into the hand.
+const DRAWING_MS: u64 = 1_500;
+const HIDE_NEVER: usize = 0;
 const HIDE_WITH_FISTS: usize = 1;
 const HIDE_ALWAYS: usize = 2;
 
@@ -211,6 +222,8 @@ struct Config {
     camera_lock: bool,
     /// The game's limit on weapons per wheel slot is lifted.
     extra_slots: bool,
+    /// More guns are carried than the game has places for on the body.
+    cycle_guns: bool,
     /// Big melee weapons are put away instead of dropped when another weapon is drawn.
     keep_melee: bool,
     /// Weapons lying around are marked in red while seek is on.
@@ -232,6 +245,7 @@ impl Config {
             protect_partner: true,
             camera_lock: true,
             extra_slots: true,
+            cycle_guns: false,
             keep_melee: true,
             seek_weapons: true,
             animals: true,
@@ -252,6 +266,7 @@ impl Config {
             protect_partner: flag("protect_partner", d.protect_partner),
             camera_lock: flag("camera_lock", d.camera_lock),
             extra_slots: flag("extra_slots", d.extra_slots),
+            cycle_guns: flag("cycle_guns", d.cycle_guns),
             keep_melee: flag("keep_melee", d.keep_melee),
             seek_weapons: flag("seek_weapons", d.seek_weapons),
             animals: flag("animals", d.animals),
@@ -270,6 +285,7 @@ impl Config {
         s.set("protect_partner", self.protect_partner)?;
         s.set("camera_lock", self.camera_lock)?;
         s.set("extra_slots", self.extra_slots)?;
+        s.set("cycle_guns", self.cycle_guns)?;
         s.set("keep_melee", self.keep_melee)?;
         s.set("seek_weapons", self.seek_weapons)?;
         s.set("animals", self.animals)?;
@@ -475,15 +491,47 @@ struct State {
     slots_pending: bool,
     loadout_at: u64,
     stowed_since: Option<u64>,
+    /// The guns taken off the body, and whose.
+    bare: logic::Bare,
+    bare_of: usize,
+    /// Guns just taken off, and when: they must still be there.
+    bare_check: Option<(Vec<u32>, u64)>,
+    wanted: u32,
+    /// The vehicle the player was in last.
+    ride: Option<usize>,
+    wheel_at: u64,
     /// What the player carries, for which ped, and whether they were in a vehicle since.
     carry: logic::Carry,
+    /// Guns the player left at their vehicle.
+    stowed: logic::Stowed,
+    carry_since: u64,
+    room: logic::Room,
+    /// The submachine gun that is leaving the first place, how far that is, and since when.
+    sorting: Option<(u32, u8, u64)>,
+    /// Going through the guns of a slot on the open wheel.
+    picker: Picker,
+    sort_tries: u32,
+    sort_since: Option<u64>,
+    /// Rounds for each gun when last looked at, and what they were before a weapon was given back.
+    ammo: Vec<(u32, u32)>,
+    ammo_before: Option<(u64, Vec<(u32, u32)>)>,
+    ammo_at: u64,
+    left_out_since: Option<u64>,
+    /// Guns that can't be put away: they aren't the player's own.
+    stay: Vec<u32>,
     /// Worn weapons this mod made invisible.
     covered: Vec<ScriptHandle>,
+    /// The gun strap made invisible, as `(render data, its place, the mask as written)`.
+    strap: Vec<(usize, usize, [u32; 2])>,
     /// Guns put out of sight one by one.
     stow: logic::Stow,
     stick_was_down: bool,
     legend: logic::Legend,
     legend_at: u64,
+    mine: logic::Mine,
+    mine_at: u64,
+    /// The guns the game itself gave a place on the body.
+    places: logic::Places,
     /// The model of each melee weapon that has been in the hand.
     held_models: Vec<(Weapon, u64)>,
     carry_of: usize,
@@ -502,7 +550,6 @@ struct State {
     badge: Overlay,
     badge_since: Option<u64>,
     badge_set: bool,
-    arc: Overlay,
     /// What the reticle shows now: x, y, radius, colour.
     drawn: Option<(i32, i32, i32, i32)>,
     /// When seek was last seen running, and when its weapons were last listed.
@@ -686,6 +733,21 @@ fn equipped_object(me: &Ped<'_>, place: usize) -> Option<(usize, Model, u32)> {
     }
 }
 
+/// How long an object is, in metres: the longest side of its model's bounding box.
+fn length_of(object: usize) -> Option<f32> {
+    let ok = |p: usize| (0x10000..0x0000_8000_0000_0000).contains(&p) && p & 7 == 0;
+    // SAFETY: a live object of the game's pool, with its model's archetype; the pointer is checked.
+    let (min, max) = unsafe {
+        let arch = engine::rd::<usize>(object + layout::entity::ARCHETYPE);
+        if !ok(arch) {
+            return None;
+        }
+        (engine::rd::<[f32; 3]>(arch + ARCHETYPE_BOX), engine::rd::<[f32; 3]>(arch + ARCHETYPE_BOX + 16))
+    };
+    let sides = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+    sides.iter().all(|s| s.is_finite() && *s >= 0.0).then(|| sides.into_iter().fold(0.0, f32::max))
+}
+
 /// Whether what the ped holds is of a kind: 1 melee, 2 guns, 4 thrown.
 fn holds_kind(me: &Ped<'_>, kind: u32) -> bool {
     let Ok(h) = me.handle() else { return false };
@@ -699,6 +761,41 @@ fn holds_kind(me: &Ped<'_>, kind: u32) -> bool {
 /// has a name for; those go by their own name.
 fn is_melee(w: &WeaponModel) -> bool {
     w.group == "Melee" || w.group.is_empty() && logic::is_blade(&w.name)
+}
+
+/// The game's gun straps: every clothing item of the kind `gunstraps` (0xE6D5B700).
+const STRAPS: [u32; 5] = [0x9354_4E80, 0x24E8_9F38, 0xB991_AF9E, 0xD2B6_FD24, 0xC233_82AA];
+
+/// Which of the pieces a ped has on is a gun strap.
+fn strap_place(look: usize) -> Option<usize> {
+    use layout::{native_mesh as nm, ped_outfit as po};
+    // SAFETY: the caller's render data can be read; the list is checked before it is.
+    unsafe {
+        let count = (engine::rd::<u32>(look + nm::RD_COMP_COUNT) as usize).min(64);
+        let pieces = engine::rd::<usize>(look + nm::RD_COMP_RECORDS);
+        if count == 0 || !viper::native_vehicle::is_readable(pieces, count * po::RDREC_SIZE) {
+            return None;
+        }
+        (0..count).find(|i| STRAPS.contains(&engine::rd::<u32>(pieces + i * po::RDREC_SIZE + po::RDREC_ITEM_HASH)))
+    }
+}
+
+/// Whether a weapon is a gun: its definition lists parts and ammunition, which no melee weapon has.
+fn is_gun(hash: u32) -> bool {
+    let ok = |p: usize| (0x10000..0x0000_8000_0000_0000).contains(&p) && p & 7 == 0;
+    // SAFETY: the registry and the lookup are the ones VIper uses; a record is game data that stays.
+    unsafe {
+        let registry = engine::rd::<usize>(link::game_addr(layout::ITEMDEF_REGISTRY));
+        if !ok(registry) {
+            return false;
+        }
+        let find: extern "C" fn(usize, u32) -> usize = core::mem::transmute(link::game_addr(layout::ITEMDEF_FIND.rva));
+        let record = find(registry, hash);
+        ok(record)
+            && engine::rd::<u32>(record + layout::ITEMDEF_REC_TYPE) == layout::ITEM_TYPE_WEAPON
+            && engine::rd::<usize>(record + ITEMDEF_REC_PARTS) != 0
+            && engine::rd::<u16>(record + ITEMDEF_REC_PARTS + 8) != 0
+    }
 }
 
 /// Addresses of a loaded melee weapon's put-away rule: its own copy and the one it shares with its
@@ -775,12 +872,83 @@ const ITEM_PLACE: usize = 0x40;
 const ITEM_MARK: usize = 0x58;
 const ITEM_OWNER: usize = 0x5C;
 const KEEP_LOADOUT_MS: u64 = 250;
+/// In a weapon's definition record: the list of a gun's parts and ammunition, and its length.
+const ITEMDEF_REC_PARTS: usize = 0x50;
 /// How near a weapon like the one that came back is taken for the one that was dropped.
 const COPY_RADIUS: f32 = 30.0;
 const COPY_DEPTH: f32 = 150.0;
 /// How long a weapon must have been put away before it is equipped again.
 const STOWED_MS: u64 = 600;
+/// How long one step of the sorting may take.
+const SORT_STEP_MS: u64 = 4000;
+/// A gun that was just drawn is not put away before this.
+const SORT_REST_MS: u64 = 1000;
+/// A tap of the button isn't the wheel, which also needs a moment to write what it highlights.
+const WHEEL_MS: u64 = 400;
+/// The game draws what its wheel had highlighted; the gun from the list comes after that, and is
+/// drawn again if it didn't come.
+const CHOSEN_MS: u64 = 350;
+const CHOSEN_AGAIN_MS: u64 = 1500;
+const LIST_EVERY_MS: u64 = 30;
+/// The slots of guns, by their number on the wheel: at the top, beside it, at the bottom, at the left.
+const TILES: [usize; 4] = [0, 1, 4, 6];
+/// How long the middle may name another gun than the slot shows before something is done again.
+const NAMED_MS: u64 = 300;
+const NAMED_TIMES: u32 = 4;
+/// The sound of the game's own menus for a step to something else, and the set it is in
+/// ("Frontend_Menu_Sounds").
+const MENU_SOUNDS: u32 = 0xC39B_8368;
+const MENU_CLICK: u32 = 0x2290_93E8;
+/// How long a gun stays chosen before it is drawn on the open wheel.
+const SHOW_MS: u64 = 200;
+const CYCLE_DOWN: u8 = 100;
+
+/// How long a vehicle's wheel may be gone before every gun is in its list again.
+const SORTED_MS: u64 = 250;
+/// In an item: the number of the place on the body it belongs to, and those of the four for guns.
+const ITEM_WORN_AT: usize = 0x50;
+const EQUIP_PLACES: [i32; 4] = [2, 3, 9, 10];
+/// In an item: its number, whose it is, and its look.
+const ITEM_NUMBER: usize = 0x28;
+const ITEM_KEPT_BY: usize = 0x30;
+const ITEM_LOOK: usize = 0x80;
+const LOOK_NUMBER: usize = 0x20;
+const FISTS: u32 = 0x5595_784F;
+/// How long the wheel's slots stay filled after it closes.
+const FILLED_MS: u64 = 600;
+/// How long a submachine gun has been in the first place, with nothing in the hand, before it moves.
+const SORT_AFTER_MS: u64 = 2500;
+/// How often moving it is tried after a load.
+const SORT_TRIES: u32 = 6;
+/// How long the game gets to take in a weapon that was given back, before the ammo is compared.
+const AMMO_CHECK_MS: u64 = 3000;
+/// A drop this big between two looks is written to the log.
+const AMMO_DROP: u32 = 15;
+/// How long a gun must have been without a place before it goes back into the loadout.
+const LEFT_OUT_MS: u64 = 3000;
 const WHEEL: [Control; 2] = [Control::named("INPUT_OPEN_WHEEL_MENU"), Control::named("INPUT_SELECT_WEAPON")];
+
+/// The controller, also while Windows doesn't say that the game has the focus: then only what the game
+/// itself reads tells that it is played, and Windows is asked for the triggers, which it leaves out.
+fn game_pad(now: u64) -> pad::PadState {
+    let mut out = pad::read_game_pad(now);
+    let Some(own) = pad::read_game_devices() else { return out };
+    out.connected = true;
+    out.buttons |= own.buttons;
+    if win32::focused_window().is_none() {
+        for s in (0..4).filter_map(win32::xinput_get_state) {
+            out.left_trigger = out.left_trigger.max(s.gamepad.left_trigger);
+            out.right_trigger = out.right_trigger.max(s.gamepad.right_trigger);
+        }
+    }
+    out
+}
+
+/// Whether the player holds the wheel open. The game's control doesn't always read as held while it
+/// is, so the controller's own button counts too.
+fn wheel_open(g: &Game<'_>) -> bool {
+    WHEEL.iter().any(|&c| controls::pressed(g, c) || controls::raw_value(g, c) > 0.5) || game_pad(g.now_ms()).buttons & pad::BTN_LB != 0
+}
 
 /// The player's items of this weapon that belong to their loadout, and whether each is equipped.
 fn loadout_items(me: &Ped<'_>, weapon: Weapon) -> Vec<(usize, u32, bool)> {
@@ -804,6 +972,14 @@ fn loadout_items(me: &Ped<'_>, weapon: Weapon) -> Vec<(usize, u32, bool)> {
     }
 }
 
+/// The player's item an entry of the wheel is for.
+fn item_of(me: &Ped<'_>, f: &wheel::Face) -> Option<usize> {
+    let number = u64::from(f.item[2]) << 32 | u64::from(f.item[3]);
+    let items = loadout_items(me, Weapon::from_hash(f.weapon));
+    // SAFETY: `loadout_items` returns live items of the player.
+    items.into_iter().map(|i| i.0).find(|&i| unsafe { engine::rd::<u64>(i + ITEM_NUMBER) } == number)
+}
+
 /// Marks a weapon that was put away as equipped, as the vehicle's loadout does. Returns whether it is.
 fn equip_from_loadout(me: &Ped<'_>, weapon: Weapon) -> bool {
     let items = loadout_items(me, weapon);
@@ -816,9 +992,46 @@ fn equip_from_loadout(me: &Ped<'_>, weapon: Weapon) -> bool {
     true
 }
 
+/// Marks an equipped gun as put away, wherever the game keeps it, without dropping it.
+fn take_off(me: &Ped<'_>, gun: u32) -> bool {
+    let Ok(model) = me.model() else { return false };
+    let who = logic::owner_of(model.hash());
+    let items: Vec<_> = loadout_items(me, Weapon::from_hash(gun)).into_iter().filter(|i| i.2).collect();
+    let marks: Option<Vec<_>> = items.iter().map(|i| Some((i.0, logic::put_away_mark(i.1, who)?))).collect();
+    let Some(marks) = marks.filter(|m| !m.is_empty()) else { return false };
+    for (item, mark) in marks {
+        // SAFETY: a live item of the player's, whose mark is known.
+        unsafe { engine::wr(item + ITEM_MARK, mark) };
+    }
+    true
+}
+
+/// Marks an equipped weapon the player owns as put away, the way the vehicle's loadout does.
+fn unequip_owned(me: &Ped<'_>, weapon: Weapon) -> bool {
+    let items: Vec<_> = loadout_items(me, weapon).into_iter().filter(|i| i.2).collect();
+    if items.is_empty() || items.iter().any(|i| i.1 != logic::OWNED) {
+        return false;
+    }
+    for (item, ..) in items {
+        // SAFETY: a live item of the player's, whose mark is known.
+        unsafe { engine::wr(item + ITEM_MARK, 0u32) };
+    }
+    true
+}
+
+/// The guns worn on the player's body, place by place.
+fn worn_guns(me: &Ped<'_>) -> [Option<u32>; 4] {
+    EQUIP_WORN.map(|p| Some(equipped_object(me, p)?.2).filter(|&w| is_gun(w)))
+}
+
 /// The weapons of the player's loadout, equipped or not.
 fn loadout(me: &Ped<'_>) -> Vec<Weapon> {
     engine::weapon_items().into_iter().map(|w| Weapon::from_hash(w.hash)).filter(|&w| !loadout_items(me, w).is_empty()).collect()
+}
+
+/// Where the guns last taken off the body are stored, for each character.
+fn left_key(me: &Ped<'_>) -> Result<String> {
+    Ok(format!("left_hand_{}", logic::owner_of(me.model()?.hash())))
 }
 
 /// Where the weapons to keep equipped are stored, for each character.
@@ -829,6 +1042,53 @@ fn keep_key(me: &Ped<'_>) -> Result<String> {
 /// Where the weapon that always comes back is stored, for each character.
 fn legend_key(me: &Ped<'_>) -> Result<String> {
     Ok(format!("legendary_{}", logic::owner_of(me.model()?.hash())))
+}
+
+/// Where the weapons that are the player's for good are stored, for each character.
+fn mine_key(me: &Ped<'_>) -> Result<String> {
+    Ok(format!("permanent_{}", logic::owner_of(me.model()?.hash())))
+}
+
+/// Where the guns left at the vehicle are stored, for each character.
+fn stowed_key(me: &Ped<'_>) -> Result<String> {
+    Ok(format!("left_{}", logic::owner_of(me.model()?.hash())))
+}
+
+/// Where the guns known as sidearms (0) and as long guns (1) are stored, for each character.
+fn kind_key(me: &Ped<'_>, kind: usize) -> Result<String> {
+    Ok(format!("{}_{}", ["sidearms", "long_guns"][kind], logic::owner_of(me.model()?.hash())))
+}
+
+/// Where rounds to be given back once are stored, for each character.
+fn refill_key(me: &Ped<'_>) -> Result<String> {
+    Ok(format!("refill_{}", logic::owner_of(me.model()?.hash())))
+}
+
+fn places_key(me: &Ped<'_>) -> Result<String> {
+    Ok(format!("places_{}", logic::owner_of(me.model()?.hash())))
+}
+
+fn mine_of(g: &Game<'_>, me: &Ped<'_>) -> Vec<Weapon> {
+    let text = mine_key(me).ok().and_then(|k| g.store().get(&k)).unwrap_or_default();
+    logic::hashes(&text).into_iter().map(Weapon::from_hash).collect()
+}
+
+/// Puts a weapon into the player's inventory without drawing it.
+fn add_quietly(me: &Ped<'_>, weapon: Weapon) -> Result<()> {
+    if !me.is_alive() {
+        return Err(Error::EntityGone);
+    }
+    // SAFETY: a live ped and its own inventory.
+    unsafe {
+        let inventory = engine::inventory(me.entity().address());
+        if inventory == 0 {
+            return Err(Error::NoInventory);
+        }
+        if !engine::add_weapon_item(inventory, weapon.hash(), 1) && !engine::add_weapon_item(inventory, weapon.hash(), 0) {
+            return Err(Error::Refused("the inventory did not take the weapon"));
+        }
+    }
+    Ok(())
 }
 
 fn legend_of(g: &Game<'_>, me: &Ped<'_>) -> Option<Weapon> {
@@ -862,17 +1122,7 @@ fn return_weapon(g: &Game<'_>, weapon: Weapon) -> Result<()> {
         // Things picked up on the spot (pipes, spades) are refused with a round in them.
         return me.give_weapon(weapon, 1).or_else(|_| me.give_weapon(weapon, 0));
     }
-    // SAFETY: `player` returned a live ped; the inventory is its own.
-    unsafe {
-        let inventory = engine::inventory(me.entity().address());
-        if inventory == 0 {
-            return Err(Error::NoInventory);
-        }
-        if !engine::add_weapon_item(inventory, weapon.hash(), 1) && !engine::add_weapon_item(inventory, weapon.hash(), 0) {
-            return Err(Error::Refused("the inventory did not take the weapon"));
-        }
-    }
-    Ok(())
+    add_quietly(&me, weapon)
 }
 
 /// Where a throw leaves the thrower: beside the head, so low walls and railings are cleared.
@@ -934,7 +1184,7 @@ struct Input {
 /// also aims its own throw on the attack button, so its own "is aiming" doesn't tell the two apart. The game's
 /// controls are only asked when there is no pad to read (a pad only the runtime sees).
 fn read_input(g: &Game<'_>) -> Input {
-    let pad = pad::read_game_pad(g.now_ms());
+    let pad = game_pad(g.now_ms());
     let mouse = |vk| win32::focused_window().is_some() && win32::async_key_down(vk);
     let pad_aim = pad.left_trigger > TRIGGER_DOWN;
     let mouse_aim = mouse(VK_RBUTTON);
@@ -956,6 +1206,74 @@ fn block_attack(g: &Game<'_>) {
     for c in [ATTACK_2, MELEE_ATTACK, MELEE_ATTACK_LIGHT, MELEE_ATTACK_HEAVY, MELEE_ATTACK_ALTERNATE] {
         controls::disable(g, c);
     }
+}
+
+/// The controller's right stick, which points at a slot of the open wheel.
+fn right_stick() -> Option<(i16, i16)> {
+    if win32::focused_window().is_none() && pad::read_game_devices().is_none() {
+        return None;
+    }
+    (0..4).filter_map(win32::xinput_get_state).map(|s| (s.gamepad.thumb_rx, s.gamepad.thumb_ry)).max_by_key(|&(x, y)| {
+        let sq = |v: i16| i64::from(v) * i64::from(v);
+        sq(x) + sq(y)
+    })
+}
+
+/// An entry of the wheel, what the game had there, and what this mod made of it.
+struct Painted {
+    entry: usize,
+    was: wheel::Face,
+    now: wheel::Face,
+}
+
+/// Choosing a gun on the open wheel.
+#[derive(Default)]
+struct Picker {
+    label: wheel::Wheel,
+    /// The triggers that were down, left and right.
+    down: [bool; 2],
+    since: Option<u64>,
+    /// The gun to show in the hand while the wheel is still open, and since when it is chosen.
+    show: Option<(u32, u64)>,
+    /// The triggers don't fire or aim before they are let go.
+    hold: bool,
+    /// The entries of the wheel that were given another gun, since when the wheel is closed, the guns
+    /// for the top and the slot beside it, and what these two show.
+    painted: Vec<Painted>,
+    /// How many entries there were when there weren't two.
+    missing: Option<usize>,
+    closed: Option<u64>,
+    carried: [Vec<u32>; 3],
+    faces: [Option<u32>; 4],
+    /// Whether an item has the part its entry has a flag for, as the game had it.
+    flags: Vec<([u32; 4], u32)>,
+    /// Pistols, long guns or submachine guns, and those carried.
+    kind: Option<logic::Group>,
+    /// The item the middle should name: since when, how often it was written there, and the text it is
+    /// still to replace.
+    named: Option<([u32; 4], u64, u32, Option<Vec<u8>>)>,
+    /// The last thing the slots were made to say about their number of guns.
+    counted: [Option<(u32, u32, bool)>; 4],
+    /// The slot highlighted last, and how many changes the screen was told of.
+    lit: Option<usize>,
+    told: usize,
+    /// When guns of the other kind were last left out there.
+    sorted: Option<u64>,
+    /// The sidearms its wheel seemed to show then (place, slot and gun), and what each of the two places
+    /// really shows.
+    there: Vec<(usize, usize, u32)>,
+    live: [Option<(usize, u32)>; 2],
+    /// What the wheel of a vehicle's loadout shows while it is open.
+    theirs: Vec<(u32, u32)>,
+    /// The slot this is about: at the top, beside it, at the bottom, at the left.
+    tile: Option<usize>,
+    guns: Vec<u32>,
+    at: Option<u32>,
+    /// Where the stick points on the wheel, and the gun that has that slot by this mod's rules.
+    slot: Option<usize>,
+    own: Option<u32>,
+    /// The gun to draw, since when, and how often that was tried.
+    chosen: Option<(u32, u64, u32)>,
 }
 
 impl State {
@@ -991,12 +1309,34 @@ impl State {
             slots_pending: false,
             loadout_at: 0,
             stowed_since: None,
+            bare: logic::Bare::default(),
+            bare_of: 0,
+            bare_check: None,
+            wanted: 0,
+            ride: None,
+            wheel_at: 0,
             carry: logic::Carry::default(),
+            stowed: logic::Stowed::default(),
+            carry_since: 0,
+            room: logic::Room::default(),
+            sorting: None,
+            picker: Picker::default(),
+            sort_tries: 0,
+            sort_since: None,
+            ammo: Vec::new(),
+            ammo_before: None,
+            ammo_at: 0,
+            left_out_since: None,
+            stay: Vec::new(),
             covered: Vec::new(),
+            strap: Vec::new(),
             stow: logic::Stow::default(),
             stick_was_down: false,
             legend: logic::Legend::default(),
             legend_at: 0,
+            mine: logic::Mine::default(),
+            mine_at: 0,
+            places: logic::Places::default(),
             held_models: Vec::new(),
             carry_of: 0,
             rode: false,
@@ -1010,7 +1350,6 @@ impl State {
             badge: Overlay::new(RETICLE),
             badge_since: None,
             badge_set: false,
-            arc: Overlay::new(ARC),
             drawn: None,
             seek_seen: None,
             seek_press: SeekPress::default(),
@@ -1115,10 +1454,10 @@ impl State {
     fn stow_from_wheel(&mut self, g: &Game<'_>) {
         let now = g.now_ms();
         let Some(me) = g.player().ok().filter(|me| me.is_alive()) else { return };
-        let buttons = pad::read_game_pad(now).buttons;
+        let buttons = game_pad(now).buttons;
         let down = buttons & pad::BTN_LEFT_THUMB != 0 && buttons & pad::BTN_RIGHT_THUMB == 0;
         let click = down && !core::mem::replace(&mut self.stick_was_down, down);
-        let open = WHEEL.iter().any(|&c| controls::pressed(g, c) || controls::raw_value(g, c) > 0.5);
+        let open = wheel_open(g);
         let held = me.weapon_in_hand().ok().flatten();
         match self.stow.update(open, click, held.map(|w| w.hash()), now) {
             Some(logic::StowStep::Marked(on)) => {
@@ -1145,6 +1484,123 @@ impl State {
         Ok(())
     }
 
+    /// With Hide Guns on, takes the guns off the body for as long as they aren't seen: the game, its
+    /// people and its police go by what is there, not by what can be seen. Of two long guns it has the
+    /// one that isn't drawn carried in the left hand, which goes too. They wait in the loadout and are
+    /// back as soon as the wheel's button is pressed.
+    fn bare_body(&mut self, g: &Game<'_>) {
+        let now = g.now_ms();
+        let Some(me) = g.player().ok().filter(|me| me.is_alive()) else { return };
+        let ped = me.entity().address();
+        if ped != self.carry_of {
+            return;
+        }
+        if ped != self.bare_of {
+            self.bare_of = ped;
+            self.bare_check = None;
+            self.ride = None;
+            self.bare = logic::Bare::default();
+            // Saved without them.
+            let text = left_key(&me).ok().and_then(|k| g.store().get(&k)).unwrap_or_default();
+            self.bare.gone = logic::hashes(&text).into_iter().collect();
+        }
+        let wanted = me.wanted_level().unwrap_or(0);
+        if core::mem::replace(&mut self.wanted, wanted) != wanted {
+            let worn = worn_guns(&me);
+            let text = format!("wanted level {wanted}; on the body {worn:x?}, taken off {:x?}, in hand {:?}", self.bare.gone, me.weapon_in_hand());
+            self.note(format_args!("{text}"));
+        }
+        let settled = now.saturating_sub(self.carry_since) >= logic::Stowed::SETTLE_MS;
+        // The player took it themselves, or doesn't have it any more. Just loaded, the game may not
+        // have given it yet.
+        self.bare.gone.retain(|&w| {
+            let items = loadout_items(&me, Weapon::from_hash(w));
+            if items.is_empty() { !settled } else { !items.iter().any(|i| i.2) }
+        });
+        if let Some((guns, _)) = self.bare_check.take_if(|c| now.saturating_sub(c.1) >= BARE_CHECK_MS) {
+            for gun in guns {
+                if loadout_items(&me, Weapon::from_hash(gun)).is_empty() && me.has_weapon(Weapon::from_hash(gun)) != Ok(true) {
+                    // `keep_mine` gives it back if it is the player's for good.
+                    self.bare.off.push(gun);
+                    viper::log!("bare: {} is gone after it was taken off, not again", self.name_of(Weapon::from_hash(gun)));
+                }
+            }
+        }
+        let wheel = wheel_open(g) || game_pad(now).buttons & pad::BTN_LB != 0 || controls::pressed(g, controls::Control::named("INPUT_SELECT_WEAPON"));
+        if !settled && !wheel {
+            return;
+        }
+        let busy = self.thrown.is_some() || self.windup.is_some() || self.leaving.is_some() || self.dropping.is_some() || self.sorting.is_some();
+        // The hands are busy for a moment: nothing changes until they aren't.
+        if busy && !wheel {
+            return;
+        }
+        if let Ok(Some(v)) = me.vehicle() {
+            self.ride = Some(v.entity().address());
+        }
+        // Its loadout shows what is equipped. Which one it is isn't known right after a load.
+        let at_vehicle = g.nearby_vehicles(AT_VEHICLE_M).is_ok_and(|all| all.iter().any(|v| self.ride.is_none_or(|r| v.entity().address() == r)));
+        if wheel {
+            self.wheel_at = now;
+        }
+        let needed = wheel
+            || at_vehicle
+            // What was chosen there is still being drawn.
+            || now.saturating_sub(self.wheel_at) < DRAWING_MS
+            || self.cfg.hide_guns == HIDE_NEVER
+            || !self.cfg.extra_slots
+            || g.cutscene_active()
+            || !matches!(me.vehicle(), Ok(None));
+        let off_body = (!needed).then(|| {
+            let held = equipped_object(&me, EQUIP_RIGHT_HAND).map(|o| o.2);
+            let fists = me.weapon_in_hand().is_ok_and(|w| w.is_none());
+            if self.cfg.hide_guns == HIDE_ALWAYS || fists {
+                let on = |w: &Weapon| is_gun(w.hash()) && held != Some(w.hash()) && loadout_items(&me, *w).iter().any(|i| i.2);
+                (loadout(&me).into_iter().filter(on).map(|w| w.hash()).collect(), true)
+            } else {
+                // The one in the left hand, and those put out of sight one by one.
+                let left = equipped_object(&me, EQUIP_LEFT_HAND).map(|o| o.2).filter(|&w| is_gun(w));
+                let hidden = worn_guns(&me).into_iter().flatten().filter(|&w| Some(w) == left || self.stow.is_away(w) && held != Some(w));
+                (hidden.collect(), false)
+            }
+        });
+        match self.bare.update(off_body, now) {
+            Some(logic::BareStep::TakeOff(guns)) => {
+                for &gun in &guns {
+                    let done = take_off(&me, gun);
+                    if done {
+                        self.bare.gone.push(gun);
+                    } else {
+                        self.bare.off.push(gun);
+                    }
+                    viper::log!("bare: {} taken off: {done}", self.name_of(Weapon::from_hash(gun)));
+                }
+                self.bare_check = Some((guns, now));
+                // Kept when they come back: a save made meanwhile may be loaded later.
+                if let Ok(key) = left_key(&me) {
+                    let _ = g.store().set(&key, &logic::hashes_text(&self.bare.gone));
+                }
+            }
+            Some(logic::BareStep::GiveBack(guns)) => {
+                let (back, not): (Vec<u32>, Vec<u32>) = guns.into_iter().partition(|&gun| equip_from_loadout(&me, Weapon::from_hash(gun)));
+                if !back.is_empty() {
+                    viper::log!("bare: {} guns given back, {} not yet", back.len(), not.len());
+                }
+                self.bare.gone = not;
+            }
+            None => {}
+        }
+    }
+
+    /// Gives them back at once, before the mod goes.
+    fn dress_body(&mut self, g: &Game<'_>) {
+        let Some(me) = g.player().ok().filter(|me| me.is_alive() && me.entity().address() == self.bare_of) else { return };
+        for gun in core::mem::take(&mut self.bare.gone) {
+            let done = equip_from_loadout(&me, Weapon::from_hash(gun));
+            viper::log!("bare: {gun:08x} given back: {done}");
+        }
+    }
+
     /// Makes the weapons worn on the body invisible, or shows them again. They stay on the wheel, and
     /// one that is drawn is seen.
     fn cover_guns(&mut self, g: &Game<'_>) {
@@ -1154,11 +1610,13 @@ impl State {
             HIDE_WITH_FISTS => me.weapon_in_hand().is_ok_and(|w| w.is_none()),
             _ => false,
         });
+        // Until it is out of the left hand, and where it can't be taken out.
+        let left = me.as_ref().filter(|_| self.cfg.hide_guns != HIDE_NEVER).and_then(|me| Some(equipped_object(me, EQUIP_LEFT_HAND)?.2));
         let worn: Vec<ScriptHandle> = me.as_ref().map_or_else(Vec::new, |me| {
             EQUIP_WORN
                 .iter()
                 .filter_map(|&place| equipped_object(me, place))
-                .filter(|&(_, _, weapon)| all || self.stow.is_away(weapon))
+                .filter(|&(_, _, weapon)| all || self.stow.is_away(weapon) || left == Some(weapon))
                 // SAFETY: a live object, looked up in this same update.
                 .map(|(object, ..)| ScriptHandle(unsafe { engine::script_handle(object) }))
                 .collect()
@@ -1173,6 +1631,41 @@ impl State {
             viper::log!("hide guns: worn weapon hidden: {done:?}");
         }
         self.covered = worn;
+        // The strap is made to end at a long gun on the back. Without one in sight there, also while it is
+        // in the hands, its ends hang in the air.
+        let hide = self.cfg.hide_guns != HIDE_NEVER
+            && me.as_ref().is_some_and(|me| {
+                let on_back = EQUIP_WORN[2..].iter().any(|&p| equipped_object(me, p).is_some_and(|o| !all && !self.stow.is_away(o.2) && left != Some(o.2)));
+                !on_back
+            });
+        self.cover_strap(me.as_ref().map(|me| &**me), hide);
+    }
+
+    /// Hides or shows the gun strap, a piece of clothing the game puts on by itself.
+    fn cover_strap(&mut self, me: Option<&Ped<'_>>, hide: bool) {
+        if !hide && self.strap.is_empty() {
+            return;
+        }
+        let looks = me.map_or_else(Vec::new, |me| native_mesh::render_data_ptrs(native_mesh::ped_draw_handler(me)));
+        let old = core::mem::take(&mut self.strap);
+        for look in looks {
+            let was = old.iter().find(|s| s.0 == look).map(|s| (s.1, s.2));
+            let straps = strap_place(look);
+            // SAFETY: `render_data_ptrs` checked that the render data can be read; the game's thread.
+            let mask = unsafe { engine::rd::<[u32; 2]>(look + layout::native_mesh::RD_HIDDEN_MASK) };
+            let place = straps.filter(|_| hide);
+            let new = logic::strap_mask(mask, was, place);
+            if new != mask {
+                // SAFETY: as above.
+                unsafe { ((look + layout::native_mesh::RD_HIDDEN_MASK) as *mut [u32; 2]).write_unaligned(new) };
+            }
+            if let Some(place) = place {
+                if was.is_none() {
+                    self.note(format_args!("hide guns: strap hidden, piece {place}"));
+                }
+                self.strap.push((look, place, new));
+            }
+        }
     }
 
     fn name_of(&self, weapon: Weapon) -> &str {
@@ -1189,9 +1682,14 @@ impl State {
             self.lift_slot_limit(g);
         }
         self.keep_loadout(g);
+        self.make_room(g);
+        self.go_on_sorting(g);
+        self.keep_ammo(g);
         self.keep_legend(g);
+        self.keep_mine(g);
         self.mark_legend(g);
         self.stow_from_wheel(g);
+        self.bare_body(g);
         self.cover_guns(g);
         self.keep_melee(g);
         self.mark_weapons(g);
@@ -1260,13 +1758,23 @@ impl State {
             if g.now_ms() >= w.at {
                 self.windup = None;
                 self.lock = None;
-                if w.weapon == weapon {
-                    if w.game.is_some() {
-                        self.note(format_args!("the game didn't throw within {GAME_THROW_MS} ms: thrown by the mod"));
-                    }
+                if w.game.is_some() {
+                    // Thrown by the mod it would leave the hand without a movement.
+                    let after = g.now_ms().saturating_sub(w.since);
+                    self.note(format_args!("the game didn't throw, {after} ms after the press: the weapon stays in the hand"));
+                } else if w.weapon == weapon {
                     if let Err(e) = self.throw(g, &me, w, time) {
                         viper::log!("throw failed, weapon kept: {e}");
                     }
+                }
+            } else if w.game.is_some() && direct {
+                // In cover the game can take longer, and may only throw once the button is really let go.
+                let (now, whole) = (g.now_ms(), w.since + GAME_THROW_MOST_MS);
+                let since = if pressed && now >= w.since + PRESS_KEPT_MS { now } else { w.since };
+                let at = if attack { (now + GAME_THROW_MS).min(whole.max(w.at)) } else { w.at };
+                self.windup = Some(Windup { since, at, ..w });
+                if attack && !logic::tapped(now.saturating_sub(since), TAP_MS) {
+                    block_attack(g); // to the game the button is let go: it throws now
                 }
             }
         } else if self.thrown.is_some() || !(aim || quick) {
@@ -1350,6 +1858,23 @@ impl State {
             self.carry_of = ped;
             self.carry = logic::Carry::default();
             self.stowed_since = None;
+            let text = places_key(&me).ok().and_then(|k| g.store().get(&k)).unwrap_or_default();
+            self.places = logic::Places::new(&logic::hashes(&text));
+            let text = stowed_key(&me).ok().and_then(|k| g.store().get(&k)).unwrap_or_default();
+            self.stowed = logic::Stowed::new(logic::hashes(&text));
+            self.carry_since = now;
+            let known = |kind| {
+                let text = kind_key(&me, kind).ok().and_then(|k| g.store().get(&k)).unwrap_or_default();
+                logic::hashes(&text)
+            };
+            self.room = logic::Room::new(known(0), known(1));
+            self.sorting = None;
+            self.sort_tries = 0;
+            self.sort_since = None;
+            self.ammo.clear();
+            self.stay.clear();
+            self.ammo_before = None;
+            self.left_out_since = None;
         }
         if !matches!(me.vehicle(), Ok(None)) {
             self.rode = true;
@@ -1366,21 +1891,48 @@ impl State {
             if items.is_empty() {
                 continue;
             }
-            if items.iter().any(|i| i.2) { on.push(hash) } else { away.push(hash) }
+            // Those taken off the body still count as carried.
+            if items.iter().any(|i| i.2) || self.bare.gone.contains(&hash) { on.push(hash) } else { away.push(hash) }
             if items.iter().any(|i| i.1 == logic::ON_PLAYER) {
                 loose.push(hash);
             }
         }
+        let guns: Vec<u32> = on.iter().copied().filter(|&w| is_gun(w)).collect();
+        self.learn_places(g, &me);
         let rode = core::mem::take(&mut self.rode);
         self.carry.see(on, &away, loose, rode);
+        let game = rode
+            || g.cutscene_active()
+            || now.saturating_sub(self.carry_since) < logic::Stowed::SETTLE_MS;
+        let guns_away: Vec<u32> = away.iter().copied().filter(|&w| is_gun(w)).collect();
+        if self.stowed.see(guns.clone(), &guns_away, game, now) {
+            let names: Vec<String> = self.stowed.list().iter().map(|&h| String::from(self.name_of(Weapon::from_hash(h)))).collect();
+            self.note(format_args!("guns left at the vehicle: {names:?}"));
+            if let Ok(key) = stowed_key(&me) {
+                let _ = g.store().set(&key, &logic::hashes_text(self.stowed.list()));
+            }
+            // Those don't come back with the ones taken off the body.
+            if let Ok(key) = left_key(&me) {
+                let kept: Vec<u32> = logic::hashes(&g.store().get(&key).unwrap_or_default()).into_iter().filter(|&w| !self.stowed.has(w)).collect();
+                let _ = g.store().set(&key, &logic::hashes_text(&kept));
+            }
+        }
         let mut back = self.carry.wanted().to_vec();
         for w in kept_equipped(g, &me).into_iter().map(|w| w.hash()) {
             if away.contains(&w) && !back.contains(&w) {
                 back.push(w);
             }
         }
-        let choosing = WHEEL.iter().any(|&c| controls::pressed(g, c) || controls::raw_value(g, c) > 0.5);
-        if back.is_empty() || choosing {
+        // A gun the game has no place for stays put away.
+        let more = self.cfg.cycle_guns;
+        back.retain(|&w| {
+            !is_gun(w) || !self.stowed.has(w) && if more { self.room.knows(w) } else { self.places.can_return(w, &guns) }
+        });
+        if !more {
+            self.put_away_left_out(g, &me, &guns);
+        }
+        let choosing = wheel_open(g);
+        if back.is_empty() || choosing || self.sorting.is_some() {
             self.stowed_since = None;
             return;
         }
@@ -1403,6 +1955,644 @@ impl State {
         }
     }
 
+    /// Without a place on the body a gun falls out of the hand when it is aimed. So one that was
+    /// equipped as well goes back into the loadout.
+    fn put_away_left_out(&mut self, g: &Game<'_>, me: &Ped<'_>, guns: &[u32]) {
+        let worn = worn_guns(me);
+        let held = equipped_object(me, EQUIP_RIGHT_HAND).map(|o| o.2);
+        let out: Vec<u32> = guns.iter().copied().filter(|&w| held != Some(w) && !self.stay.contains(&w) && self.room.left_out(w, worn)).collect();
+        if out.is_empty() {
+            self.left_out_since = None;
+            return;
+        }
+        if g.now_ms().saturating_sub(*self.left_out_since.get_or_insert(g.now_ms())) < LEFT_OUT_MS {
+            return;
+        }
+        self.left_out_since = None;
+        for w in out {
+            let done = unequip_owned(me, Weapon::from_hash(w));
+            if done {
+                self.stowed.not_left(w);
+            } else {
+                self.stay.push(w);
+            }
+            let name = String::from(self.name_of(Weapon::from_hash(w)));
+            self.note(format_args!("more guns: {name} has no place on the body, put away: {done}"));
+        }
+    }
+
+    /// Empties a place on the body for a gun that was drawn without having one.
+    fn make_room(&mut self, g: &Game<'_>) {
+        let now = g.now_ms();
+        let Ok(me) = g.player() else { return };
+        if !me.is_alive() || me.entity().address() != self.carry_of {
+            return;
+        }
+        let worn = worn_guns(&me);
+        let in_hand = equipped_object(&me, EQUIP_RIGHT_HAND).filter(|o| is_gun(o.2));
+        let mut new = self.room.learn(worn);
+        if let Some((object, _, gun)) = in_hand.filter(|o| !self.room.knows(o.2)) {
+            let length = length_of(object);
+            if self.room.measure(gun, length.unwrap_or(0.0)) {
+                new = true;
+                let name = String::from(self.name_of(Weapon::from_hash(gun)));
+                self.note(format_args!("more guns: {name} {gun:#x} is new, length {length:?}"));
+            }
+        }
+        if new {
+            for (i, guns) in self.room.kinds().iter().enumerate() {
+                if let Ok(key) = kind_key(&me, i) {
+                    let _ = g.store().set(&key, &logic::hashes_text(guns));
+                }
+            }
+        }
+        // A thrown weapon leaves the hand while the game already brings the next one.
+        let throwing = self.thrown.is_some() || self.windup.is_some() || self.leaving.is_some() || self.dropping.is_some();
+        if throwing || !self.cfg.cycle_guns || !self.cfg.extra_slots || g.cutscene_active() || !matches!(me.vehicle(), Ok(None)) {
+            return;
+        }
+        let free = equipped_object(&me, EQUIP_RIGHT_HAND).is_none() && g.player().and_then(|p| p.wanted_level()) == Ok(0);
+        let weapons = &self.weapons;
+        let smg = |gun: u32| weapons.iter().any(|w| w.weapon.hash() == gun && logic::is_smg(&w.name));
+        if self.sorting.is_some() {
+            return;
+        }
+        let carried: Vec<u32> = loadout(&me)
+            .into_iter()
+            .filter(|&w| loadout_items(&me, w).iter().any(|i| i.2))
+            .map(|w| w.hash())
+            .collect();
+        let sort = free.then(|| logic::sort(&self.room, &carried, worn, smg)).flatten();
+        // Once the game has set everything up.
+        let settled = now.saturating_sub(self.carry_since) >= 2 * logic::Stowed::SETTLE_MS;
+        if let Some(sort) = sort.filter(|_| settled && self.sort_tries < SORT_TRIES && !wheel_open(g)) {
+            if now.saturating_sub(*self.sort_since.get_or_insert(now)) >= SORT_AFTER_MS {
+                self.start_sorting(&me, sort, now);
+            }
+            return;
+        }
+        self.sort_since = None;
+    }
+
+    /// The submachine gun has the place of the pistols. A gun that is drawn leaves its place, and the
+    /// game puts one there that has none. So: draw it, then draw the pistol that has the other place.
+    /// With two pistols worn the second step is enough.
+    fn start_sorting(&mut self, me: &Ped<'_>, sort: logic::Sort, now: u64) {
+        self.sort_since = None;
+        self.sort_tries += 1;
+        let (draw, sub, step) = match sort {
+            logic::Sort::Top { sub } => (sub, sub, 0),
+            logic::Sort::Beside { pistol, sub } => (pistol, sub, 1),
+        };
+        let done = me.select_weapon(Weapon::from_hash(draw));
+        let name = String::from(self.name_of(Weapon::from_hash(draw)));
+        self.note(format_args!("sort: {name} leaves its place, drawn: {done:?}"));
+        self.sorting = done.is_ok().then_some((sub, step, now));
+    }
+
+    fn go_on_sorting(&mut self, g: &Game<'_>) {
+        let Some((sub, step, at)) = self.sorting else { return };
+        let now = g.now_ms();
+        let Ok(me) = g.player() else { return };
+        // The player does something else: leave it as it is.
+        if !me.is_alive()
+            || me.entity().address() != self.carry_of
+            || wheel_open(g)
+            || g.cutscene_active()
+            || !matches!(me.vehicle(), Ok(None))
+        {
+            self.sorting = None;
+            self.note(format_args!("sort: stopped at step {step}"));
+            return;
+        }
+        let worn = worn_guns(&me);
+        let held = equipped_object(&me, EQUIP_RIGHT_HAND).map(|o| o.2);
+        let took = now.saturating_sub(at);
+        let late = took >= SORT_STEP_MS;
+        let ready = match step {
+            0 => held == Some(sub) && worn[0].is_some_and(|w| w != sub),
+            1 => worn[1] == Some(sub) && took >= SORT_REST_MS,
+            _ => took >= SORT_REST_MS,
+        };
+        if !ready && !late {
+            return;
+        }
+        self.note(format_args!("sort: step {step} after {took} ms, ready {ready}, on the body {worn:x?}, in hand {held:x?}"));
+        if step == 0 && ready {
+            if let Some(next) = worn[1].filter(|&w| w != sub) {
+                let done = me.select_weapon(Weapon::from_hash(next));
+                self.note(format_args!("sort: {next:x} leaves the second place, drawn: {done:?}"));
+                if done.is_ok() {
+                    self.sorting = Some((sub, 1, now));
+                    return;
+                }
+            }
+        }
+        // The first time it can come while the gun is still being drawn, so it is looked at again.
+        self.sorting = (step < 2).then_some((sub, 2, now));
+        if step < 2 && !ready {
+            // It doesn't work here: not again until the next load.
+            self.sort_tries = SORT_TRIES;
+        }
+        if held.is_some() {
+            let _ = me.holster_weapon();
+        }
+    }
+
+    /// Goes through the guns of the highlighted slot with the triggers, as the game does with melee
+    /// weapons. The wheel itself shows no more than one for each place on the body.
+    fn pick_gun(&mut self, g: &Game<'_>) {
+        let now = g.now_ms();
+        let pad = game_pad(now);
+        let down = [pad.left_trigger, pad.right_trigger].map(|t| t > CYCLE_DOWN);
+        let was = core::mem::replace(&mut self.picker.down, down);
+        let open = self.cfg.cycle_guns
+            && wheel_open(g)
+            && !viper_rt::bus::any_menu_blocking(now)
+            && !g.cutscene_active()
+            && g.player().is_ok_and(|me| me.is_alive());
+        let button = pad.buttons & pad::BTN_LB != 0;
+        // The wheel of a vehicle's loadout is the game's own business.
+        let theirs = if self.cfg.cycle_guns { wheel::at_vehicle() } else { Vec::new() };
+        if !theirs.is_empty() && self.picker.theirs != theirs {
+            let names: Vec<String> = theirs.iter().map(|&(l, w)| format!("{}: {}", if l == wheel::SIDEARM { "sidearm" } else { "long" }, self.name_of(Weapon::from_hash(w)))).collect();
+            self.note(format_args!("wheel: the vehicle's loadout shows {names:?}"));
+        }
+        self.sort_there(now, &theirs);
+        let (open, button) = (open && theirs.is_empty(), button && theirs.is_empty());
+        self.picker.theirs = theirs;
+        if (open || button) && !self.bare.gone.is_empty() {
+            // The wheel is made from what is equipped.
+            self.bare_body(g);
+        }
+        self.fill_slots(g, now, open, button);
+        if open {
+            self.count_guns();
+            self.name_gun(now);
+        } else {
+            self.picker.named = None;
+            self.picker.lit = None;
+            let told = wheel::told();
+            if core::mem::replace(&mut self.picker.told, told) != told {
+                self.note(format_args!("wheel: the screen was told of {told} changes so far"));
+            }
+        }
+        self.picker.hold &= down != [false; 2];
+        if self.picker.hold {
+            controls::disable(g, controls::ATTACK);
+            controls::disable(g, controls::AIM);
+        }
+        if !open {
+            self.picker.since = None;
+            self.picker.show = None;
+            self.picker.kind = None;
+            self.picker.tile = None;
+            self.picker.slot = None;
+            let own = self.picker.own.take();
+            if let Some(gun) = self.picker.at.take().or(own) {
+                self.picker.chosen = Some((gun, now, 0));
+            }
+            if g.player().is_ok() {
+                self.picker.label.kind(now);
+            }
+            self.draw_chosen(g, now);
+            return;
+        }
+        self.picker.chosen = None;
+        if now.saturating_sub(*self.picker.since.get_or_insert(now)) < WHEEL_MS {
+            return;
+        }
+        if let Some(slot) = right_stick().and_then(|(x, y)| logic::slot(x, y)) {
+            self.picker.slot = Some(slot);
+        }
+        let Ok(me) = g.player() else { return };
+        let held = equipped_object(&me, EQUIP_RIGHT_HAND).map(|o| o.2);
+        let is_smg = |s: &Self, w: u32| logic::is_smg(s.name_of(Weapon::from_hash(w)));
+        let faces = self.picker.faces;
+        // Long guns can't be used in a vehicle.
+        let riding = !matches!(me.vehicle(), Ok(None));
+        // The game keeps a slot highlighted when the stick is let go.
+        let slot = wheel::highlighted().or(self.picker.slot);
+        let tile = match (self.picker.label.kind(now), slot) {
+            // The top of the wheel is for pistols, the slot beside it for submachine guns.
+            (Some(wheel::SIDEARM), Some(0)) => Some(0),
+            (Some(wheel::SIDEARM), Some(1)) => Some(1),
+            (Some(wheel::SIDEARM), _) => Some(usize::from(held.is_some_and(|w| is_smg(self, w)))),
+            (Some(wheel::LONGARM), _) if riding => None,
+            // Kept without a gun: all of them are in the slot at the left.
+            (Some(wheel::LONGARM), Some(4)) if faces[2].is_none() => None,
+            (Some(wheel::LONGARM), Some(4)) => Some(2),
+            (Some(wheel::LONGARM), Some(6)) => Some(3),
+            (Some(wheel::LONGARM), _) => Some(if held.is_some() && held == faces[2] { 2 } else { 3 }),
+            _ => None,
+        };
+        let kind = tile.map(|t| [logic::Group::Pistols, logic::Group::Smgs, logic::Group::Long, logic::Group::Long][t]);
+        // Going to another slot takes back what was chosen.
+        if core::mem::replace(&mut self.picker.tile, tile) != tile {
+            self.picker.at = None;
+            self.picker.show = None;
+            self.picker.kind = kind;
+            self.picker.guns = kind.map_or_else(Vec::new, |k| self.guns_of(g, k));
+            let names: Vec<String> = self.picker.guns.iter().map(|&w| String::from(self.name_of(Weapon::from_hash(w)))).collect();
+            self.note(format_args!("wheel: slot {tile:?} highlighted, guns {names:?}"));
+        }
+        self.picker.own = None;
+        let (Some(tile), Some(kind)) = (tile, kind) else { return };
+        if self.picker.guns.is_empty() {
+            return;
+        }
+        let guns = self.picker.guns.clone();
+        let first = faces[tile].or_else(|| logic::first_gun(&guns, self.on_wheel(&me), held, kind));
+        // Pointed at, the slot gives the gun it shows, whatever the game has there.
+        if matches!(self.picker.slot, Some(0 | 1 | 4 | 6)) {
+            // In a vehicle the game draws its own, unless the slot shows another one.
+            let ours = |f: &u32| !riding || self.picker.painted.iter().any(|p| p.now.weapon == *f);
+            self.picker.own = first.filter(|f| guns.contains(f) && ours(f));
+        }
+        if guns.len() > 1 {
+            for (side, forward) in [(0, false), (1, true)] {
+                if down[side] && !was[side] {
+                    let at = guns.iter().position(|&w| Some(w) == self.picker.at.or(first)).unwrap_or(0);
+                    let gun = guns[logic::next_row(at, guns.len(), forward)];
+                    self.picker.at = Some(gun);
+                    self.picker.show = Some((gun, now));
+                    let _ = viper::audio::play_frontend(g, MENU_SOUNDS, MENU_CLICK);
+                    let name = String::from(self.name_of(Weapon::from_hash(gun)));
+                    self.note(format_args!("wheel: {name} chosen"));
+                }
+            }
+        }
+        // Several quick presses draw only the last one.
+        if let Some((gun, _)) = self.picker.show.filter(|s| now.saturating_sub(s.1) >= SHOW_MS) {
+            self.picker.show = None;
+            self.picker.hold = true;
+            if held != Some(gun) {
+                let done = me.select_weapon(Weapon::from_hash(gun));
+                self.note(format_args!("wheel: drawn with the wheel open: {done:?}"));
+            }
+        }
+    }
+
+    /// At a vehicle's or a locker's wheel, the slot at the top goes through pistols only and the one beside
+    /// it through SMGs only. The game has every sidearm in both. What a slot shows stays in the list
+    /// until the player goes on from it.
+    fn sort_there(&mut self, now: u64, theirs: &[(u32, u32)]) {
+        let changed = match wheel::lit_there().filter(|&at| !theirs.is_empty() && at < 2) {
+            Some(at) => {
+                self.picker.sorted = Some(now);
+                let all = wheel::sidearms_there();
+                let of = |from: &[(usize, usize, u32)], place| -> Vec<(usize, u32)> { from.iter().filter(|a| a.0 == place).map(|a| (a.1, a.2)).collect() };
+                for place in 0..2 {
+                    self.picker.live[place] = logic::shown_last(&of(&all, place), &of(&self.picker.there, place), self.picker.live[place]);
+                }
+                self.picker.there = all;
+                let live = self.picker.live;
+                wheel::leave_out(|w| live.iter().flatten().any(|l| l.1 == w) || logic::is_smg(self.name_of(Weapon::from_hash(w))) == (at == 1))
+            }
+            // A slot can be gone for a moment while it goes on.
+            None if theirs.is_empty() && self.picker.sorted.is_some_and(|at| now.saturating_sub(at) < SORTED_MS) => 0,
+            None => {
+                self.picker.sorted = None;
+                self.picker.live = [None; 2];
+                self.picker.there = Vec::new();
+                wheel::leave_out(|_| true)
+            }
+        };
+        if changed > 0 {
+            self.note(format_args!("wheel: {changed} sidearms sorted for the vehicle's slot {:?}", wheel::lit_there()));
+        }
+    }
+
+    /// Has the middle of the wheel name the gun its highlighted slot shows.
+    fn name_gun(&mut self, now: u64) {
+        let Some(slot) = wheel::highlighted() else { return };
+        let Some(tile) = TILES.iter().position(|&t| t == slot) else { return };
+        let (sidearms, long) = (wheel::in_slots(wheel::SIDEARM), wheel::in_slots(wheel::LONGARM));
+        let entry = if tile < 2 { sidearms.get(tile) } else { long.get(tile - 2) };
+        let (Some(shown), Some(named)) = (entry.copied().flatten().and_then(wheel::face), wheel::named()) else { return };
+        let text = wheel::name_text();
+        let (item, since, times, said) = match self.picker.named.take() {
+            Some(n) if n.0 == shown.item => n,
+            // The mod writes it at once; the text there now is still that of the last gun.
+            last => (shown.item, now, 0, last.and(text.clone())),
+        };
+        if named != item {
+            // The first time, or the game took it back.
+            if times == 0 || now.saturating_sub(since) >= NAMED_MS {
+                let done = wheel::name(item);
+                if times < 2 {
+                    self.note(format_args!("wheel: the middle is to name {item:x?}, not {named:x?}: {done}"));
+                }
+                self.picker.named = Some((item, now, times + 1, said));
+            } else {
+                self.picker.named = Some((item, since, times, said));
+            }
+            return;
+        }
+        let same = said.is_some() && said == text;
+        if said.is_some() && !same {
+            self.note(format_args!("wheel: the middle says {:?} after {} ms", String::from_utf8_lossy(&text.unwrap_or_default()), now.saturating_sub(since)));
+        } else if same && times < NAMED_TIMES && now.saturating_sub(since) >= NAMED_MS {
+            // The screen may have missed it.
+            let done = wheel::name(item);
+            self.note(format_args!("wheel: the middle still has the old name, told again: {done}"));
+            self.picker.named = Some((item, now, times + 1, said));
+            return;
+        } else if same {
+            self.picker.named = Some((item, since, times, said));
+            return;
+        }
+        self.picker.named = Some((item, now, times, None));
+    }
+
+    /// Has the slots for guns say which of how many they show.
+    fn count_guns(&mut self) {
+        // The numbers are drawn when the slot is highlighted.
+        let lit = wheel::highlighted();
+        if core::mem::replace(&mut self.picker.lit, lit) != lit {
+            wheel::show_counts();
+        }
+        for i in 0..4 {
+            let guns = &self.picker.carried[i.min(2)];
+            let Some(at) = self.picker.faces[i].and_then(|f| guns.iter().position(|&g| g == f)) else { continue };
+            let (at, of) = (at as u32 + 1, guns.len() as u32);
+            let (label, n) = if i < 2 { (wheel::SIDEARM, i) } else { (wheel::LONGARM, i - 2) };
+            let Some(done) = wheel::count(label, n, at, of) else { continue };
+            if self.picker.counted[i].replace((at, of, done)) != Some((at, of, done)) {
+                self.note(format_args!("wheel: slot {i} says {at} / {of}: {done}"));
+            }
+        }
+    }
+
+    /// Makes the slot at the top of the wheel show a pistol and the one beside it a submachine gun, or
+    /// the fists without one. From when the button goes down, so that the wheel opens with them, until
+    /// a moment after it closes; then the game has its own back.
+    fn fill_slots(&mut self, g: &Game<'_>, now: u64, open: bool, button: bool) {
+        if !self.cfg.cycle_guns {
+            return self.unfill_slots();
+        }
+        let Ok(me) = g.player() else {
+            // The world goes, and the wheel with it.
+            self.picker.painted.clear();
+            return;
+        };
+        wheel::watch_entries();
+        wheel::listen();
+        let playing = me.is_alive() && !g.cutscene_active();
+        let riding = !matches!(me.vehicle(), Ok(None));
+        if !playing || !(open || button) {
+            // The game still reads what was selected as the wheel closes.
+            if now.saturating_sub(*self.picker.closed.get_or_insert(now)) >= FILLED_MS || !playing {
+                self.unfill_slots();
+            }
+            return;
+        }
+        if self.picker.closed.take().is_some() || self.picker.painted.is_empty() {
+            self.picker.carried = [logic::Group::Pistols, logic::Group::Smgs, logic::Group::Long].map(|k| self.guns_of(g, k));
+        }
+        let (sidearms, long) = (wheel::in_slots(wheel::SIDEARM), wheel::in_slots(wheel::LONGARM));
+        let ([a, b], [c, d]) = (&sidearms[..], &long[..]) else {
+            let n = sidearms.len() * 10 + long.len();
+            if self.picker.missing != Some(n) {
+                self.picker.missing = Some(n);
+                self.note(format_args!("wheel: {} slots for sidearms and {} for long guns, left as it is", sidearms.len(), long.len()));
+            }
+            return;
+        };
+        self.picker.missing = None;
+        // What the game has there: it may have changed an entry since.
+        let game = |p: &Picker, e: usize, f: wheel::Face| p.painted.iter().find(|p| p.entry == e && p.now == f).map_or(f, |p| p.was);
+        // The first slot is the one at the top, whichever place on the body its gun has.
+        let slots = [*a, *b, *c, *d].map(|e| e.and_then(|e| wheel::face(e).map(|is| (e, is, game(&self.picker, e, is)))));
+        for (_, _, was) in slots.into_iter().flatten() {
+            if !self.picker.flags.iter().any(|f| f.0 == was.item) {
+                self.picker.flags.push((was.item, was.flag));
+            }
+        }
+        let held = equipped_object(&me, EQUIP_RIGHT_HAND).map(|o| o.2);
+        let chosen: [Option<u32>; 4] = core::array::from_fn(|i| self.picker.at.filter(|_| self.picker.tile == Some(i)));
+        let there = slots.map(|s| s.map(|s| s.2.weapon));
+        // All long guns are in the slot at the left, unless the game has made none there.
+        let left = slots[3].is_some();
+        let long = if left { [None, logic::slot_gun(&self.picker.carried[2], chosen[3], held, there[3], there[2])] } else { logic::long_guns(&self.picker.carried[2], [chosen[2], chosen[3]], held, [there[2], there[3]]) };
+        for i in 0..4 {
+            if riding && i > 1 {
+                // Long guns stay as the game has them.
+                self.picker.faces[i] = None;
+                continue;
+            }
+            let Some((entry, is, was)) = slots[i] else { continue };
+            let gun = match i {
+                0 | 1 => logic::slot_gun(&self.picker.carried[i], chosen[i], held, there[i], there[1 - i]),
+                _ => long[i - 2],
+            };
+            self.picker.faces[i] = gun;
+            let want = match gun {
+                Some(gun) if gun == was.weapon => Some(was),
+                Some(gun) => self.face_of(&me, gun, None),
+                // No submachine gun, or the slot at the bottom: the fists. A slot for pistols without one stays as it is.
+                None if i == 1 || i == 2 && left => self.face_of(&me, FISTS, Some(&was)),
+                None => Some(was),
+            };
+            let Some(want) = want else { continue };
+            if want == is {
+                continue;
+            }
+            // First the copies the open wheel draws, while they are still known by what they were.
+            let copies: Vec<usize> = wheel::copies().into_iter().filter(|&c| wheel::face(c).is_some_and(|f| f.item == is.item)).collect();
+            for &c in &copies {
+                wheel::set_face(c, want);
+            }
+            let done = wheel::set_face(entry, want);
+            if !self.picker.flags.iter().any(|f| f.0 == want.item) {
+                self.picker.flags.push((want.item, want.flag));
+            }
+            self.picker.painted.retain(|p| p.entry != entry);
+            if want != was {
+                self.picker.painted.push(Painted { entry, was, now: want });
+            }
+            let (from, to) = (String::from(self.name_of(Weapon::from_hash(is.weapon))), String::from(self.name_of(Weapon::from_hash(want.weapon))));
+            self.note(format_args!("wheel: slot {i} showed {from}, now {to}: {done}, {} copies, open {open}", copies.len()));
+        }
+    }
+
+    /// Gives the game its own entries back.
+    fn unfill_slots(&mut self) {
+        for p in core::mem::take(&mut self.picker.painted) {
+            if wheel::face(p.entry) == Some(p.now) {
+                let done = wheel::set_face(p.entry, p.was);
+                self.note(format_args!("wheel: the game has {:08x} back: {done}", p.was.weapon));
+            }
+        }
+        self.picker.faces = [None; 4];
+    }
+
+    /// The entry the wheel would have for a gun the player carries, or for the fists (`like`: an entry
+    /// of the same character).
+    fn face_of(&self, me: &Ped<'_>, gun: u32, like: Option<&wheel::Face>) -> Option<wheel::Face> {
+        let weapon = Weapon::from_hash(gun);
+        let item = match like {
+            None => loadout_items(me, weapon).into_iter().find(|i| i.2)?.0,
+            Some(f) => {
+                // SAFETY: a live ped, its own inventory and the items in it.
+                unsafe {
+                    let inventory = engine::inventory(me.entity().address());
+                    let mine = engine::rd::<usize>(item_of(me, f)? + ITEM_KEPT_BY);
+                    let all = if inventory == 0 { Vec::new() } else { engine::find_items(inventory, gun) };
+                    all.into_iter().find(|&i| engine::rd::<usize>(i + ITEM_KEPT_BY) == mine)?
+                }
+            }
+        };
+        // SAFETY: a live item of the player; its parts are there or 0.
+        let (id, look) = unsafe {
+            let id = [0x24, 0x20, 0x2C, 0x28].map(|o| engine::rd::<u32>(item + o));
+            let parts = engine::rd::<usize>(item + ITEM_LOOK);
+            (id, if parts == 0 { 0 } else { engine::rd::<u32>(parts + LOOK_NUMBER) })
+        };
+        let flag = self.picker.flags.iter().find(|f| f.0 == id).map_or(0, |f| f.1);
+        Some(wheel::Face { weapon: gun, item: id, look, flag })
+    }
+
+    /// The guns the wheel shows at the top, beside it, and in the two slots of long guns. Each weapon
+    /// keeps the number of its place, also one that is not worn there.
+    fn on_wheel(&self, me: &Ped<'_>) -> [Option<u32>; 4] {
+        let worn = worn_guns(me);
+        let mut shown = worn;
+        for weapon in loadout(me) {
+            for (item, _, on) in loadout_items(me, weapon) {
+                // SAFETY: `loadout_items` returns live items of the player.
+                let at = unsafe { engine::rd::<i32>(item + ITEM_WORN_AT) };
+                if let Some(i) = EQUIP_PLACES.iter().position(|&p| on && p == at) {
+                    // Of two with the same place the wheel shows the one that isn't worn.
+                    if worn[i] != Some(weapon.hash()) {
+                        shown[i] = Some(weapon.hash());
+                    }
+                }
+            }
+        }
+        shown
+    }
+
+    /// The equipped guns of a kind.
+    fn guns_of(&self, g: &Game<'_>, kind: logic::Group) -> Vec<u32> {
+        let Ok(me) = g.player() else { return Vec::new() };
+        let known = &self.room.kinds()[usize::from(kind == logic::Group::Long)];
+        let fits = |w: u32| {
+            let smg = logic::is_smg(self.name_of(Weapon::from_hash(w)));
+            known.contains(&w) && (kind == logic::Group::Long || smg == (kind == logic::Group::Smgs))
+        };
+        let mut guns: Vec<u32> = loadout(&me)
+            .into_iter()
+            .filter(|&w| fits(w.hash()) && loadout_items(&me, w).iter().any(|i| i.2))
+            .map(|w| w.hash())
+            .collect();
+        guns.sort_unstable();
+        guns.dedup();
+        guns
+    }
+
+    fn draw_chosen(&mut self, g: &Game<'_>, now: u64) {
+        let Some((gun, at, times)) = self.picker.chosen else { return };
+        if now.saturating_sub(at) < if times == 0 { CHOSEN_MS } else { CHOSEN_AGAIN_MS } {
+            return;
+        }
+        let Ok(me) = g.player() else { return };
+        let held = equipped_object(&me, EQUIP_RIGHT_HAND).map(|o| o.2);
+        self.picker.chosen = None;
+        if held == Some(gun) {
+            // The game may still be about to bring another one.
+            self.picker.chosen = (times == 0).then_some((gun, now, 1));
+            return;
+        }
+        if times > 1 {
+            return;
+        }
+        let done = me.select_weapon(Weapon::from_hash(gun));
+        let name = String::from(self.name_of(Weapon::from_hash(gun)));
+        self.note(format_args!("wheel: draws {name}, in hand {held:x?}: {done:?}"));
+        self.picker.chosen = done.is_ok().then_some((gun, now, times + 1));
+    }
+
+    /// Watches the guns' ammo. Giving a weapon back must not cost any.
+    fn keep_ammo(&mut self, g: &Game<'_>) {
+        let now = g.now_ms();
+        if now < self.ammo_at + KEEP_LOADOUT_MS || g.cutscene_active() {
+            return;
+        }
+        self.ammo_at = now;
+        let Ok(me) = g.player() else { return };
+        if !me.is_alive() || me.entity().address() != self.carry_of || now.saturating_sub(self.carry_since) < AMMO_CHECK_MS {
+            return;
+        }
+        let ammo = self.count_ammo(&me);
+        if self.ammo.is_empty() && !ammo.is_empty() {
+            let text: Vec<String> = ammo.iter().map(|&(w, n)| format!("{} {n}", self.name_of(Weapon::from_hash(w)))).collect();
+            self.note(format_args!("ammo: {text:?}"));
+            self.refill(g, &me, &ammo);
+        }
+        for (gun, was, is) in logic::ammo_lost(&self.ammo, &ammo, AMMO_DROP) {
+            let name = String::from(self.name_of(Weapon::from_hash(gun)));
+            self.note(format_args!("ammo: {name} went from {was} to {is}"));
+        }
+        if let Some((at, before)) = self.ammo_before.take() {
+            if now.saturating_sub(at) < AMMO_CHECK_MS {
+                self.ammo_before = Some((at, before));
+            } else {
+                for (gun, was, is) in logic::ammo_lost(&before, &ammo, 1) {
+                    let name = String::from(self.name_of(Weapon::from_hash(gun)));
+                    let done = me.set_ammo(Weapon::from_hash(gun), was);
+                    self.note(format_args!("ammo: {name} lost rounds when a weapon was given back, {is} instead of {was}: {done:?}"));
+                }
+            }
+        }
+        self.ammo = ammo;
+    }
+
+    /// The rounds for every gun carried; one entry for guns that share them.
+    fn count_ammo(&self, me: &Ped<'_>) -> Vec<(u32, u32)> {
+        let mut types = Vec::new();
+        let mut all = Vec::new();
+        for &gun in self.room.kinds().iter().flatten() {
+            let weapon = Weapon::from_hash(gun);
+            if me.has_weapon(weapon) != Ok(true) {
+                continue;
+            }
+            let (Ok(Some(kind)), Ok(rounds)) = (me.ammo_type(weapon), me.ammo(weapon)) else { continue };
+            if !types.contains(&kind) {
+                types.push(kind);
+                all.push((gun, rounds));
+            }
+        }
+        all
+    }
+
+    /// Gives rounds back once, to guns that have none, as noted in the store: `gun:rounds`.
+    fn refill(&mut self, g: &Game<'_>, me: &Ped<'_>, ammo: &[(u32, u32)]) {
+        let Ok(key) = refill_key(me) else { return };
+        let Some(text) = g.store().get(&key).filter(|t| !t.is_empty()) else { return };
+        let _ = g.store().set(&key, "");
+        for (gun, rounds) in logic::rounds(&text) {
+            let empty = ammo.iter().any(|&(w, n)| w == gun && n == 0);
+            let done = empty.then(|| me.set_ammo(Weapon::from_hash(gun), rounds));
+            let name = String::from(self.name_of(Weapon::from_hash(gun)));
+            self.note(format_args!("ammo: {rounds} rounds back for {name}: {done:?}"));
+        }
+    }
+
+    /// Remembers which guns the game wears on the body, and over a restart too.
+    fn learn_places(&mut self, g: &Game<'_>, me: &Ped<'_>) {
+        let before = self.places;
+        self.places.see(EQUIP_WORN.map(|p| Some(equipped_object(me, p)?.2).filter(|&w| is_gun(w))));
+        if self.places == before {
+            return;
+        }
+        let names: Vec<String> = self.places.hashes().iter().map(|&h| String::from(self.name_of(Weapon::from_hash(h)))).collect();
+        self.note(format_args!("guns with a place on the body: {names:?}"));
+        if let Ok(key) = places_key(me) {
+            let _ = g.store().set(&key, &logic::hashes_text(&self.places.hashes()));
+        }
+    }
+
     /// Gives the legendary weapon back when it is gone: thrown, dropped, taken or left in a vehicle.
     fn keep_legend(&mut self, g: &Game<'_>) {
         let now = g.now_ms();
@@ -1421,13 +2611,13 @@ impl State {
             || self.dropping.is_some()
             || g.cutscene_active()
             || !matches!(me.vehicle(), Ok(None))
-            || WHEEL.iter().any(|&c| controls::pressed(g, c) || controls::raw_value(g, c) > 0.5);
+            || wheel_open(g);
         let items = loadout_items(&me, weapon);
         // Any item of it counts, wherever the game keeps it: there must never be two.
         let has = if items.is_empty() {
             carried(&me, weapon) > 0 || me.has_weapon(weapon) != Ok(false)
         } else {
-            items.iter().any(|i| i.2)
+            items.iter().any(|i| i.2) || self.bare.gone.contains(&weapon.hash())
         };
         if !self.legend.update(weapon.hash(), has, busy, now) {
             return;
@@ -1445,10 +2635,69 @@ impl State {
         }
     }
 
+    /// Gives back the weapons that are the player's for good, and keeps them on the wheel.
+    fn keep_mine(&mut self, g: &Game<'_>) {
+        let now = g.now_ms();
+        if now < self.mine_at + KEEP_LOADOUT_MS {
+            return;
+        }
+        self.mine_at = now;
+        let Ok(me) = g.player() else { return };
+        if !me.is_alive() {
+            return;
+        }
+        let legend = legend_of(g, &me);
+        let list: Vec<(u32, bool)> = mine_of(g, &me)
+            .into_iter()
+            .filter(|&w| Some(w) != legend)
+            .map(|w| {
+                let items = loadout_items(&me, w);
+                let has = if items.is_empty() {
+                    carried(&me, w) > 0 || me.has_weapon(w) != Ok(false)
+                } else {
+                    // Without the extra slots the game would put it away again at once, and a gun
+                    // comes back only to a place of its own, which `keep_loadout` sees to.
+                    !self.cfg.extra_slots || is_gun(w.hash()) || items.iter().any(|i| i.2)
+                };
+                (w.hash(), has)
+            })
+            .collect();
+        let busy = self.thrown.is_some()
+            || self.windup.is_some()
+            || self.leaving.is_some()
+            || self.dropping.is_some()
+            || g.cutscene_active()
+            || !matches!(me.vehicle(), Ok(None))
+            || wheel_open(g);
+        let Some(hash) = self.mine.due(me.entity().address(), &list, busy, now) else { return };
+        let weapon = Weapon::from_hash(hash);
+        let name = String::from(self.name_of(weapon));
+        if !loadout_items(&me, weapon).is_empty() {
+            let done = equip_from_loadout(&me, weapon);
+            self.note(format_args!("permanent: {name} {weapon} was put away, equipped again: {done}"));
+            return;
+        }
+        // A gun without a place would push out one of the others.
+        if !self.cfg.cycle_guns && self.room.left_out(hash, worn_guns(&me)) {
+            if !self.stay.contains(&hash) {
+                self.stay.push(hash);
+                self.note(format_args!("permanent: {name} waits, both places for its kind are taken"));
+            }
+            return;
+        }
+        self.ammo_before = Some((now, self.count_ammo(&me)));
+        let done = add_quietly(&me, weapon);
+        self.note(format_args!("permanent: {name} {weapon} was gone, given back: {done:?}"));
+        if done.is_ok() {
+            // Only melee weapons are known by their looks: guns on the ground stay there.
+            self.clear_copies(g, weapon);
+        }
+    }
+
     /// While the weapon wheel is open with the legendary weapon in hand, marks its card in gold.
     fn mark_legend(&mut self, g: &Game<'_>) {
         let now = g.now_ms();
-        let open = WHEEL.iter().any(|&c| controls::pressed(g, c) || controls::raw_value(g, c) > 0.5);
+        let open = wheel_open(g);
         let held = || {
             let me = g.player().ok().filter(|me| me.is_alive() && matches!(me.vehicle(), Ok(None)))?;
             let weapon = me.weapon_in_hand().ok()??;
@@ -2161,7 +3410,6 @@ impl State {
             self.hide_marker(g);
             return;
         };
-        self.draw_arc(g, at, &lock, (position, rotation, tan, screen));
         if !self.reticle.on {
             self.drawn = None;
         }
@@ -2193,35 +3441,11 @@ impl State {
         }
     }
 
-    /// The path the weapon will take to the head.
-    fn draw_arc(&mut self, g: &Game<'_>, to: Vec3, lock: &Lock, view: (Vec3, Rotation, f32, (f32, f32))) {
-        let (camera, rotation, tan, screen) = view;
-        let from = g.player().and_then(|me| release_point(&me, lock.path.shoulder, to)).ok();
-        let Some(from) = from.filter(|p| p.is_finite()) else {
-            self.arc.hide(g);
-            return;
-        };
-        let Some(movie) = self.arc.show(g) else { return };
-        let basis = math::basis_of(rotation);
-        let kind = if lock.clear { ARC_CLEAR } else { ARC_BLOCKED };
-        let mut frame = String::new();
-        for i in 1..ARC_MARKS {
-            let t = i as f32 / ARC_MARKS as f32;
-            let point = logic::arc_point(from, to, lock.path.height, t);
-            if let Some((x, y, _)) = logic::project(camera, basis, tan, screen, point) {
-                // Thinner towards the target; the movie draws nothing under 30%.
-                let scale = (30.0 + 20.0 * (1.0 - t)) * screen.1 / 1080.0;
-                let _ = write!(frame, "{kind},{},{},{};", x as i32, y as i32, scale as i32);
-            }
-        }
-        let _ = movie.call(g, "root.setFrame", &[MovieArg::Str(&frame)]);
-    }
-
     /// While seek is on, points at every weapon, valuable and collectable lying nearby. The marks are drawn over the picture, so
     /// walls don't hide them.
     fn mark_weapons(&mut self, g: &Game<'_>) {
         let now = g.now_ms();
-        let buttons = pad::read_game_pad(now).buttons;
+        let buttons = game_pad(now).buttons;
         let on_foot = !g.cutscene_active() && g.player().is_ok_and(|me| is_standing(&me) && matches!(me.vehicle(), Ok(None)));
         // The game's own byte doesn't cover every way seek runs, the press does.
         let sticks = pad::BTN_LEFT_THUMB | pad::BTN_RIGHT_THUMB;
@@ -2306,7 +3530,6 @@ impl State {
 
     fn hide_marker(&mut self, g: &Game<'_>) {
         self.reticle.hide(g);
-        self.arc.hide(g);
     }
 
     /// Hands every thrown weapon back and removes what the mod put in the world.
@@ -2327,6 +3550,7 @@ impl State {
             }
         }
         self.unhide(g);
+        self.cover_strap(g.player().ok().as_ref().map(|me| &**me), false);
         for h in core::mem::take(&mut self.covered) {
             if let Some(o) = object_of(g, h) {
                 let _ = o.entity().reset_alpha();
@@ -2340,7 +3564,6 @@ impl State {
         self.restore_put_away();
         self.reticle.release(g);
         self.badge.release(g);
-        self.arc.release(g);
         self.seek_marks.release(g);
     }
 }
@@ -2351,10 +3574,18 @@ struct Settings {
     stored: Vec<Weapon>,
     /// The legendary weapon's name, for its row.
     legend: String,
+    /// The weapons on the open permanent loadout page.
+    mine: Vec<Weapon>,
+}
+
+fn store_mine(g: &Game<'_>, me: &Ped<'_>, list: &[Weapon]) -> Result<()> {
+    let hashes: Vec<u32> = list.iter().map(|w| w.hash()).collect();
+    g.store().set(&mine_key(me)?, &logic::hashes_text(&hashes))
 }
 
 const PAGE_MAIN: u32 = 0;
 const PAGE_TRUCK: u32 = 1;
+const PAGE_MINE: u32 = 2;
 
 const ROW_ENABLED: usize = 0;
 const ROW_RANGE: usize = 1;
@@ -2371,6 +3602,9 @@ const ROW_ANIMALS: usize = 11;
 const ROW_TRUCK: usize = 12;
 const ROW_HIDE: usize = 13;
 const ROW_LEGEND: usize = 14;
+const ROW_MINE: usize = 15;
+const ROW_MORE: usize = 16;
+const ROW_AMMO: usize = 17;
 
 impl Settings {
     fn rows(&self) -> Vec<Row> {
@@ -2385,8 +3619,8 @@ impl Settings {
                 .detail(IMPACTS[c.impact])
                 .description("Auto: sharp weapons kill, blunt ones knock out for a minute. Or always one of them."),
             Row::toggle("Protect Partner", c.protect_partner).description("Never lock onto Jason or Lucia."),
-            Row::toggle("Reticle and Arc", c.marker)
-                .description("Circle on the head and the throw's path. Red: clear throw. Amber: something is in the way."),
+            Row::toggle("Reticle", c.marker)
+                .description("Circle on the head. Red: clear throw. Amber: something is in the way."),
             Row::toggle("Extra Weapon Slots", c.extra_slots)
                 .description("Carry more than the game allows per slot. Covers every weapon type, melee included."),
             Row::toggle("Camera Lock", c.camera_lock)
@@ -2405,6 +3639,11 @@ impl Settings {
             Row::action("Legendary Weapon")
                 .detail(self.legend.clone())
                 .description("Hold a melee weapon and select this: it always comes back to you, thrown, dropped or lost. Select again to undo."),
+            Row::submenu("Permanent Loadout")
+                .description("Make weapons you find yours for good, guns too. They stay on your wheel and come back if you lose them."),
+            Row::toggle("Cycle Guns (Test)", c.cycle_guns)
+                .description("Carry more than two sidearms and two long guns. On the wheel, highlight one and press LT or RT to go through them. The top is for pistols, the slot beside it for SMGs. Needs Extra Weapon Slots."),
+            Row::action("Refill Ammo").description("Fills up the ammo of every gun you carry."),
         ]
     }
 
@@ -2459,18 +3698,77 @@ impl Settings {
         g.notify(&if on { format!("{name} is legendary: it always comes back to you.") } else { format!("{name} is an ordinary weapon again.") })
     }
 
+    fn mine_page(&mut self, g: &Game<'_>) -> Result<Page> {
+        let rows = self.mine_rows(g)?;
+        Ok(Page::new(PAGE_MINE, "Permanent Loadout", rows))
+    }
+
+    fn mine_rows(&mut self, g: &Game<'_>) -> Result<Vec<Row>> {
+        self.mine = mine_of(g, &*g.player()?);
+        let mut rows = alloc::vec![Row::action("Add Weapon in Hand")
+            .description("Hold a weapon you found and select this. It is then yours for good.")];
+        rows.extend(self.mine.iter().map(|&w| {
+            Row::toggle(self.weapon_name(w), true).description("Turn off to take it off the list. You keep the weapon, but it no longer comes back.")
+        }));
+        Ok(rows)
+    }
+
+    fn add_mine(&self, g: &Game<'_>) -> Result<()> {
+        let me = g.player()?;
+        let Some(weapon) = me.weapon_in_hand()? else { return g.notify("Hold the weapon you want to keep first.") };
+        let (name, extra) = (self.weapon_name(weapon), self.state.borrow().cfg.extra_slots);
+        let known = {
+            let st = self.state.borrow();
+            let model = st.weapons.iter().find(|w| w.weapon == weapon);
+            let melee = holds_kind(&me, CARRY_KIND_MELEE) || model.is_some_and(is_melee);
+            melee || is_gun(weapon.hash())
+        };
+        if !known {
+            viper::log!("permanent: {name} {weapon} can't be added");
+            return g.notify("This can't be added. Guns and melee weapons can.");
+        }
+        let mut list = mine_of(g, &me);
+        if list.contains(&weapon) {
+            return g.notify(&format!("{name} is already in your permanent loadout."));
+        }
+        list.push(weapon);
+        store_mine(g, &me, &list)?;
+        viper::log!("permanent: {name} {weapon} added, {} in all", list.len());
+        g.notify(&if extra {
+            format!("{name} is now in your permanent loadout.")
+        } else {
+            format!("{name} added. Turn on Extra Weapon Slots as well, to keep it on your wheel.")
+        })
+    }
+
+    fn drop_mine(&self, g: &Game<'_>, weapon: Weapon) -> Result<()> {
+        let me = g.player()?;
+        let mut list = mine_of(g, &me);
+        list.retain(|&w| w != weapon);
+        store_mine(g, &me, &list)?;
+        viper::log!("permanent: {weapon} taken off, {} in all", list.len());
+        g.notify(&format!("{} is an ordinary weapon again.", self.weapon_name(weapon)))
+    }
+
     fn keep_equipped(&self, g: &Game<'_>, weapon: Weapon, on: bool) -> Result<()> {
         let me = g.player()?;
         let mut kept = kept_equipped(g, &me);
         kept.retain(|&w| w != weapon);
         if on {
             kept.push(weapon);
+            let mut st = self.state.borrow_mut();
+            st.stowed.forget(weapon.hash());
+            g.store().set(&stowed_key(&me)?, &logic::hashes_text(st.stowed.list()))?;
         }
         let hashes: Vec<u32> = kept.iter().map(|w| w.hash()).collect();
         g.store().set(&keep_key(&me)?, &logic::hashes_text(&hashes))?;
         viper::log!("keep equipped: {weapon} {on}, {} in all", kept.len());
         if on && !self.state.borrow().cfg.extra_slots {
             return g.notify("Turn on Extra Weapon Slots as well.");
+        }
+        let st = self.state.borrow();
+        if on && is_gun(weapon.hash()) && !st.places.has(weapon.hash()) && !(st.cfg.cycle_guns && st.room.knows(weapon.hash())) {
+            return g.notify("Equip this gun at your vehicle once. After that it is kept while it has a place on you: two long guns and two sidearms fit.");
         }
         Ok(())
     }
@@ -2499,6 +3797,40 @@ impl MenuHandler for Settings {
                 return Ok(());
             }
             Event::Selected { page: PAGE_TRUCK, .. } => return Ok(()),
+            Event::Selected { page: PAGE_MAIN, row: ROW_MINE } => {
+                let page = self.mine_page(g)?;
+                menu.push(page);
+                return Ok(());
+            }
+            Event::Selected { page: PAGE_MINE, row } | Event::Toggled { page: PAGE_MINE, row, .. } => {
+                match row.checked_sub(1) {
+                    None => self.add_mine(g)?,
+                    Some(i) => {
+                        let Some(&weapon) = self.mine.get(i) else { return Ok(()) };
+                        self.drop_mine(g, weapon)?;
+                    }
+                }
+                let rows = self.mine_rows(g)?;
+                if let Some(page) = menu.page_mut() {
+                    page.set_rows(rows);
+                }
+                return Ok(());
+            }
+            Event::Selected { page: PAGE_MAIN, row: ROW_AMMO } => {
+                let me = g.player()?;
+                let mut filled = 0;
+                for weapon in loadout(&me) {
+                    // Weapons without ammo are passed over.
+                    let (Ok(have), Ok(most)) = (me.ammo(weapon), me.max_ammo(weapon)) else { continue };
+                    if !is_gun(weapon.hash()) || me.has_weapon(weapon) != Ok(true) || have >= most {
+                        continue;
+                    }
+                    let done = me.set_ammo(weapon, most);
+                    viper::log!("refill: {weapon} from {have} to {most}: {done:?}");
+                    filled += u32::from(done.is_ok());
+                }
+                return g.notify(if filled > 0 { "Ammo refilled." } else { "Your guns are full already." });
+            }
             Event::Selected { page: PAGE_MAIN, row: ROW_LEGEND } => {
                 self.choose_legend(g)?;
                 self.name_legend(g);
@@ -2518,6 +3850,7 @@ impl MenuHandler for Settings {
                 Event::Toggled { row: ROW_MARKER, on, .. } => c.marker = on,
                 Event::Toggled { row: ROW_CAMERA, on, .. } => c.camera_lock = on,
                 Event::Toggled { row: ROW_SLOTS, on, .. } => c.extra_slots = on,
+                Event::Toggled { row: ROW_MORE, on, .. } => c.cycle_guns = on,
                 Event::Toggled { row: ROW_KEEP, on, .. } => c.keep_melee = on,
                 Event::Toggled { row: ROW_SEEK, on, .. } => c.seek_weapons = on,
                 Event::Toggled { row: ROW_ANIMALS, on, .. } => c.animals = on,
@@ -2553,7 +3886,7 @@ fn register(m: &mut Mod) {
     m.description("Hitman-style throw lock-on for melee weapons.");
     let state: Shared = Rc::new(RefCell::new(State::new()));
 
-    m.mod_menu(Settings { state: state.clone(), stored: Vec::new(), legend: String::new() });
+    m.mod_menu(Settings { state: state.clone(), stored: Vec::new(), legend: String::new(), mine: Vec::new() });
 
     let st = state.clone();
     m.unbound_action("throw_melee", move |_| {
@@ -2579,15 +3912,25 @@ fn register(m: &mut Mod) {
             let melee = s.weapons.iter().filter(|w| is_melee(w)).count();
             viper::log!("ready: {melee} of {} weapons are melee so far", s.weapons.len());
         }
-        let st = st.clone();
+        let (st, picking) = (st.clone(), st.clone());
         g.every(16, move |g| {
             st.borrow_mut().tick(g);
+            Ok(Flow::Continue)
+        });
+        let st = picking.clone();
+        g.every(LIST_EVERY_MS, move |g| {
+            let mut st = st.borrow_mut();
+            st.pick_gun(g);
             Ok(Flow::Continue)
         });
         Ok(())
     });
 
     m.on_unload(move |g| {
+        wheel::leave_out(|_| true);
+        wheel::stop();
+        state.borrow_mut().unfill_slots();
+        state.borrow_mut().dress_body(g);
         state.borrow_mut().unload(g);
         Ok(())
     });

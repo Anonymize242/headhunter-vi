@@ -140,6 +140,20 @@ pub fn is_blade(name: &str) -> bool {
     WORDS.iter().any(|w| name.contains(w))
 }
 
+/// Whether a gun's name is that of a submachine gun or machine pistol. Special versions keep the
+/// model's name ("Chromium W-10").
+pub fn is_smg(name: &str) -> bool {
+    const MODELS: &[&str] = &["VF5", "VF5C", "Vatra", "W-10", "DW-9", "DSG", "PD-90"];
+    name.split_whitespace().any(|w| MODELS.iter().any(|m| m.eq_ignore_ascii_case(w))) || name.to_lowercase().ends_with("type 9")
+}
+
+/// Which of the guns a slot seems to show it really does. A slot that was replaced is still there for a
+/// while, so it is the one that came last. `was` is what there was before, `last` the answer to that.
+pub fn shown_last(is: &[(usize, u32)], was: &[(usize, u32)], last: Option<(usize, u32)>) -> Option<(usize, u32)> {
+    let new = is.iter().rev().find(|i| !was.contains(i)).copied();
+    new.or(last.filter(|l| is.contains(l))).or(is.last().copied())
+}
+
 /// Tells from the player's own presses of both sticks whether seek is on.
 #[derive(Default)]
 pub struct SeekPress {
@@ -288,6 +302,194 @@ impl Carry {
     }
 }
 
+/// Guns the player put away at their vehicle. They stay there until the player takes them again,
+/// whatever else is set to come back.
+#[derive(Default)]
+pub struct Stowed {
+    list: Vec<u32>,
+    /// Guns equipped when last seen.
+    on: Vec<u32>,
+    /// The last one put away, and when.
+    last: Option<(u32, u64)>,
+}
+
+impl Stowed {
+    /// Taking another gun into the same slot puts the first one away a moment before.
+    const SWAP_MS: u64 = 1000;
+
+    /// After a load the game moves weapons about by itself.
+    pub const SETTLE_MS: u64 = 15_000;
+
+    pub fn new(list: Vec<u32>) -> Self {
+        Self { list, on: Vec::new(), last: None }
+    }
+
+    /// Takes in the guns that are equipped and those put away; returns whether the list changed.
+    /// `game`: the game may have put them away itself. It also does when another gun is taken.
+    pub fn see(&mut self, on: Vec<u32>, away: &[u32], game: bool, now: u64) -> bool {
+        let before = self.list.len();
+        self.list.retain(|w| !on.contains(w));
+        let taken = on.iter().any(|w| !self.on.contains(w));
+        if let Some((gun, _)) = self.last.filter(|l| taken && now.saturating_sub(l.1) <= Self::SWAP_MS) {
+            self.list.retain(|&w| w != gun);
+        }
+        let mut changed = self.list.len() != before;
+        if !game && !taken {
+            for &w in away.iter().filter(|w| self.on.contains(w)) {
+                if !self.list.contains(&w) {
+                    self.list.push(w);
+                    self.last = Some((w, now));
+                    changed = true;
+                }
+            }
+        }
+        self.on = on;
+        changed
+    }
+
+    pub fn has(&self, gun: u32) -> bool {
+        self.list.contains(&gun)
+    }
+
+    pub fn forget(&mut self, gun: u32) {
+        self.list.retain(|&w| w != gun);
+    }
+
+    /// The mod itself put this gun away: the player didn't leave it.
+    pub fn not_left(&mut self, gun: u32) {
+        self.forget(gun);
+        self.on.retain(|&w| w != gun);
+    }
+
+    pub fn list(&self) -> &[u32] {
+        &self.list
+    }
+}
+
+/// Which guns are sidearms and which are long guns. The game has places on the body for two of each.
+#[derive(Default)]
+pub struct Room {
+    /// Guns seen in the places of sidearms, and in those of long guns.
+    kinds: [Vec<u32>; 2],
+}
+
+impl Room {
+    /// Pistols are about 0.2 m long, rifles and shotguns about 1 m.
+    const LONG: f32 = 0.45;
+
+    pub fn new(sidearms: Vec<u32>, long: Vec<u32>) -> Self {
+        Self { kinds: [sidearms, long] }
+    }
+
+    pub fn kinds(&self) -> &[Vec<u32>; 2] {
+        &self.kinds
+    }
+
+    fn kind(&self, gun: u32) -> Option<usize> {
+        self.kinds.iter().position(|k| k.contains(&gun))
+    }
+
+    pub fn knows(&self, gun: u32) -> bool {
+        self.kind(gun).is_some()
+    }
+
+    /// Learns the kind of the guns worn; returns whether something is new.
+    pub fn learn(&mut self, worn: [Option<u32>; 4]) -> bool {
+        let mut new = false;
+        for (i, gun) in worn.into_iter().enumerate() {
+            if let Some(gun) = gun.filter(|&g| self.kind(g) != Some(i / 2)) {
+                self.kinds[1 - i / 2].retain(|&g| g != gun);
+                self.kinds[i / 2].push(gun);
+                new = true;
+            }
+        }
+        new
+    }
+
+    /// Tells the kind of a gun never worn yet, such as one just picked up, by how long it is in
+    /// metres. Where the game then wears it counts for more. Returns whether something is new.
+    pub fn measure(&mut self, gun: u32, length: f32) -> bool {
+        if self.knows(gun) || !(0.05..3.0).contains(&length) {
+            return false;
+        }
+        self.kinds[(length >= Self::LONG) as usize].push(gun);
+        true
+    }
+
+    /// Whether this gun has no place, and both of its kind are taken by others.
+    pub fn left_out(&self, gun: u32, worn: [Option<u32>; 4]) -> bool {
+        let Some(k) = self.kind(gun) else { return false };
+        !worn.contains(&Some(gun)) && worn[k * 2..k * 2 + 2].iter().all(|w| w.is_some())
+    }
+}
+
+/// The guns taken off the body while they aren't wanted there. An invisible one still counts for the
+/// game: people and the police react to it. They go into the loadout, and come back for the wheel.
+#[derive(Default)]
+pub struct Bare {
+    /// Guns to take off, seen since.
+    seen: Option<(Vec<u32>, u64)>,
+    pub gone: Vec<u32>,
+    /// Whether they went because the hands are empty, not only out of the left hand.
+    all: bool,
+    /// The game won't have these put away.
+    pub off: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BareStep {
+    TakeOff(Vec<u32>),
+    GiveBack(Vec<u32>),
+}
+
+impl Bare {
+    /// The game may only be moving a gun from one place to another.
+    const STILL_MS: u64 = 400;
+
+    /// `off_body`: the guns that shouldn't be on the body, and whether these are all of them; `None`
+    /// while the player needs them, above all for the wheel.
+    pub fn update(&mut self, off_body: Option<(Vec<u32>, bool)>, now: u64) -> Option<BareStep> {
+        let back = match &off_body {
+            None => true,
+            Some((_, all)) => self.all && !all,
+        };
+        if back {
+            self.seen = None;
+            self.all = false;
+            return (!self.gone.is_empty()).then(|| BareStep::GiveBack(self.gone.clone()));
+        }
+        let (guns, all) = off_body?;
+        let guns: Vec<u32> = guns.into_iter().filter(|g| !self.gone.contains(g) && !self.off.contains(g)).collect();
+        if guns.is_empty() {
+            self.seen = None;
+            return None;
+        }
+        match &self.seen {
+            Some((before, since)) if *before == guns => {
+                if now.saturating_sub(*since) < Self::STILL_MS {
+                    return None;
+                }
+            }
+            _ => {
+                self.seen = Some((guns, now));
+                return None;
+            }
+        }
+        self.seen = None;
+        self.all = all;
+        Some(BareStep::TakeOff(guns))
+    }
+}
+
+/// The mark of an item the player put away, by the store it is in; `None` for stores not known.
+pub fn put_away_mark(place: u32, who: u32) -> Option<u32> {
+    match place {
+        OWNED => Some(0),
+        ON_PLAYER | IN_VEHICLE | TAKEN => Some(PUT_AWAY | who),
+        _ => None,
+    }
+}
+
 /// Putting one gun out of sight from the weapon wheel: a click while the wheel is open, on the gun
 /// that is then chosen. Until it is drawn again, it is not seen on the body.
 #[derive(Default)]
@@ -398,12 +600,216 @@ impl Legend {
     }
 }
 
+/// The weapons the player made theirs for good: which one to give back or equip again now.
+#[derive(Default)]
+pub struct Mine {
+    ped: usize,
+    since: u64,
+    each: Vec<Legend>,
+}
+
+impl Mine {
+    /// After a load or a change of character the weapons take a while to be there.
+    pub const SETTLE_MS: u64 = 15_000;
+
+    /// `weapons`: each of them, and whether the player has it. One at a time.
+    pub fn due(&mut self, ped: usize, weapons: &[(u32, bool)], busy: bool, now: u64) -> Option<u32> {
+        if ped != self.ped {
+            *self = Mine { ped, since: now, each: Vec::new() };
+        }
+        let busy = busy || now.saturating_sub(self.since) < Self::SETTLE_MS;
+        self.each.retain(|l| weapons.iter().any(|w| w.0 == l.weapon));
+        for &(weapon, has) in weapons {
+            let at = self.each.iter().position(|l| l.weapon == weapon).unwrap_or_else(|| {
+                self.each.push(Legend { weapon, ..Legend::default() });
+                self.each.len() - 1
+            });
+            if self.each[at].update(weapon, has, busy, now) {
+                return Some(weapon);
+            }
+        }
+        None
+    }
+}
+
+/// The guns the game itself put in its places on the body: two sidearms, two long guns. A gun that
+/// is only marked as equipped gets no place, and falls out of the hand when it is aimed.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Places([u32; 4]);
+
+impl Places {
+    pub fn new(hashes: &[u32]) -> Self {
+        let mut p = Self::default();
+        for (place, &h) in p.0.iter_mut().zip(hashes) {
+            *place = h;
+        }
+        p
+    }
+
+    pub fn hashes(&self) -> [u32; 4] {
+        self.0
+    }
+
+    /// Takes in what is worn now. An empty place keeps its gun: that one is in the hand, or away.
+    pub fn see(&mut self, worn: [Option<u32>; 4]) {
+        for (i, w) in worn.into_iter().enumerate() {
+            if let Some(w) = w {
+                self.0.iter_mut().filter(|p| **p == w).for_each(|p| *p = 0);
+                self.0[i] = w;
+            }
+        }
+    }
+
+    pub fn has(&self, gun: u32) -> bool {
+        gun != 0 && self.0.contains(&gun)
+    }
+
+    /// Whether a gun that was put away can come back: it had a place, and no gun without one is
+    /// equipped that may be about to take it.
+    pub fn can_return(&self, gun: u32, equipped: &[u32]) -> bool {
+        self.has(gun) && equipped.iter().all(|&e| self.has(e))
+    }
+}
+
 pub fn hashes(text: &str) -> Vec<u32> {
     text.split_whitespace().filter_map(|h| u32::from_str_radix(h, 16).ok()).collect()
 }
 
+/// How the sidearms worn get their right places: a pistol in the first (the top of the wheel), a
+/// submachine gun in the second. A gun that is drawn leaves its place, and the game puts one there
+/// that has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sort {
+    /// The submachine gun leaves the first place to a pistol.
+    Top { sub: u32 },
+    /// The pistol leaves the second place to a submachine gun.
+    Beside { pistol: u32, sub: u32 },
+}
+
+pub fn sort(room: &Room, carried: &[u32], worn: [Option<u32>; 4], smg: impl Fn(u32) -> bool) -> Option<Sort> {
+    let waiting = |want: bool| {
+        let mut guns = carried.iter().copied().filter(|&g| room.kinds()[0].contains(&g) && smg(g) == want);
+        guns.find(|&g| !worn.contains(&Some(g)))
+    };
+    let (top, beside) = (worn[0]?, worn[1]?);
+    match (smg(top), smg(beside)) {
+        (true, _) if waiting(false).is_some() => Some(Sort::Top { sub: top }),
+        (false, false) => waiting(true).map(|sub| Sort::Beside { pistol: beside, sub }),
+        _ => None,
+    }
+}
+
+/// The guns of one kind of slot on the wheel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Pistols,
+    Smgs,
+    Long,
+}
+
+/// The slot a stick points at: 0 at the top, then clockwise to 7. `None` near the middle.
+pub fn slot(x: i16, y: i16) -> Option<usize> {
+    let (x, y) = (f32::from(x), f32::from(y));
+    if x * x + y * y < 16_000.0 * 16_000.0 {
+        return None;
+    }
+    // tan 22.5 degrees: a slot is 45 degrees wide.
+    const HALF: f32 = 0.414_213_56;
+    let (ax, ay) = (x.abs(), y.abs());
+    Some(match (ax < ay * HALF, ay < ax * HALF) {
+        (true, _) => if y > 0.0 { 0 } else { 4 },
+        (_, true) => if x > 0.0 { 2 } else { 6 },
+        _ => match (x > 0.0, y > 0.0) {
+            (true, true) => 1,
+            (true, false) => 3,
+            (false, false) => 5,
+            (false, true) => 7,
+        },
+    })
+}
+
+/// Whether the game sees the attack button held, this long after the press: for a tap, and for another
+/// one now and then in case it didn't take the first, as when it was still going into aiming.
+pub fn tapped(since: u64, tap: u64) -> bool {
+    const AGAIN_AFTER: u64 = 1000;
+    const EVERY: u64 = 700;
+    since < tap || since >= AGAIN_AFTER && (since - AGAIN_AFTER) % EVERY < 2 * tap
+}
+
+/// Where the `call` at `rva` goes, given its bytes.
+pub fn calls(rva: u32, code: [u8; 5]) -> Option<u32> {
+    let far = i32::from_le_bytes([code[1], code[2], code[3], code[4]]);
+    (code[0] == 0xE8).then(|| (rva + 5).wrapping_add_signed(far))
+}
+
+/// Which gun a slot for sidearms shows: the one chosen there, the one in the hand, the one the game
+/// has there, the one it has in the other slot, or any. Only guns of the slot's kind.
+pub fn slot_gun(guns: &[u32], chosen: Option<u32>, held: Option<u32>, there: Option<u32>, other: Option<u32>) -> Option<u32> {
+    [chosen, held, there, other].into_iter().flatten().find(|g| guns.contains(g)).or(guns.first().copied())
+}
+
+/// Which guns the two slots of long guns show: what was chosen there, else what the game has there.
+/// One in the hand that has neither slot gets the second. Never the same in both.
+pub fn long_guns(guns: &[u32], chosen: [Option<u32>; 2], held: Option<u32>, there: [Option<u32>; 2]) -> [Option<u32>; 2] {
+    let mut out = chosen;
+    if let Some(h) = held.filter(|h| guns.contains(h) && !chosen.contains(&Some(*h)) && !there.contains(&Some(*h))) {
+        if let Some(free) = [1, 0].into_iter().find(|&i| out[i].is_none()) {
+            out[free] = Some(h);
+        }
+    }
+    for i in 0..2 {
+        if out[i].is_none() {
+            let mut any = [there[i], there[1 - i]].into_iter().flatten().chain(guns.iter().copied());
+            out[i] = any.find(|g| !out.contains(&Some(*g)));
+        }
+    }
+    out
+}
+
+/// The gun a slot stands for until another is chosen: the one the wheel shows there, else the one in the
+/// hand, else the first.
+pub fn first_gun(guns: &[u32], shown: [Option<u32>; 4], held: Option<u32>, group: Group) -> Option<u32> {
+    let place = match group {
+        Group::Pistols => shown[0],
+        Group::Smgs => shown[1],
+        Group::Long => None,
+    };
+    [place, held].into_iter().flatten().find(|g| guns.contains(g)).or(guns.first().copied())
+}
+
+/// The row after or before `at` of `len`, round and round.
+pub fn next_row(at: usize, len: usize, forward: bool) -> usize {
+    (at + if forward { 1 } else { len.max(1) - 1 }) % len.max(1)
+}
+
+/// Guns with fewer rounds than before, by `least` or more, or none left: gun, before, now.
+pub fn ammo_lost(before: &[(u32, u32)], now: &[(u32, u32)], least: u32) -> Vec<(u32, u32, u32)> {
+    let find = |gun| now.iter().find(|n| n.0 == gun).map(|n| n.1);
+    before.iter().filter_map(|&(gun, was)| Some((gun, was, find(gun)?))).filter(|&(_, was, is)| is.saturating_add(least) <= was).collect()
+}
+
+/// `gun:rounds` pairs, the gun in hexadecimal.
+pub fn rounds(text: &str) -> Vec<(u32, u32)> {
+    let pair = |t: &str| t.split_once(':').and_then(|(g, n)| Some((u32::from_str_radix(g, 16).ok()?, n.parse().ok()?)));
+    text.split_whitespace().filter_map(pair).collect()
+}
+
 pub fn hashes_text(hashes: &[u32]) -> String {
     hashes.iter().map(|h| format!("{h:08x}")).collect::<Vec<_>>().join(" ")
+}
+
+/// The game's mask of clothing pieces that are not drawn, with the gun strap's bit set or cleared.
+/// `was`: where this mod set a bit and the mask it left. When the game has written the mask since,
+/// that bit is the game's own.
+pub fn strap_mask(mask: [u32; 2], was: Option<(usize, [u32; 2])>, place: Option<usize>) -> [u32; 2] {
+    let mut out = mask;
+    if let Some((i, _)) = was.filter(|w| w.1 == mask && Some(w.0) != place) {
+        out[i >> 5 & 1] &= !(1 << (i & 31));
+    }
+    if let Some(i) = place {
+        out[i >> 5 & 1] |= 1 << (i & 31);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -609,6 +1015,115 @@ mod tests {
     }
 
     #[test]
+    fn a_gun_put_in_the_vehicle_stays_there() {
+        const AK: u32 = 1;
+        const RIFLE: u32 = 2;
+        const PISTOL: u32 = 3;
+        let mut s = Stowed::default();
+        assert!(!s.see(vec![AK, RIFLE], &[PISTOL], false, 0), "away from the start: not put there now");
+        assert!(s.see(vec![AK], &[RIFLE, PISTOL], false, 0));
+        assert!(s.has(RIFLE) && !s.has(PISTOL));
+        assert!(!s.see(vec![AK], &[RIFLE, PISTOL], false, 0));
+        // The other one too, and kept over a restart.
+        assert!(s.see(vec![], &[AK, RIFLE, PISTOL], false, 0));
+        let mut s = Stowed::new(s.list().to_vec());
+        assert!(!s.see(vec![], &[AK, RIFLE, PISTOL], true, 0));
+        assert!(s.has(AK) && s.has(RIFLE));
+        // Taken out again: an ordinary gun.
+        assert!(s.see(vec![AK], &[RIFLE, PISTOL], false, 0));
+        assert!(!s.has(AK) && s.has(RIFLE));
+        // Put away by the game, on a ride or for another gun.
+        assert!(!s.see(vec![], &[AK, RIFLE, PISTOL], true, 0));
+        assert!(!s.has(AK));
+        s.see(vec![AK], &[RIFLE, PISTOL], false, 0);
+        assert!(!s.see(vec![PISTOL], &[AK, RIFLE], false, 0));
+        assert!(!s.has(AK));
+        // The game takes one off just before it puts the other on: a swap too.
+        let mut s = Stowed::default();
+        s.see(vec![AK], &[RIFLE], false, 0);
+        assert!(s.see(vec![], &[AK, RIFLE], false, 100));
+        assert!(s.see(vec![RIFLE], &[AK], false, 400));
+        assert!(!s.has(AK));
+    }
+
+    fn pistols(_: u32) -> bool {
+        false
+    }
+
+    #[test]
+    fn submachine_guns_by_name() {
+        for n in ["Zhang Wu Type 9", "Neon Sunset Type 9", "Chromium W-10", "Vom Feuer VF5C", "VF5 SMG", "BZI Vatra", "Schlamm DW-9", "Eris Fresh DSG", "ADB PD-90"] {
+            assert!(is_smg(n), "{n}");
+        }
+        for n in ["Klose K17", "Scorpio Nipper .38", "Girardi ES9", "Schlamm DRX", "Duke 1922", "Wortham WCR1", "Arras Bullhead", ""] {
+            assert!(!is_smg(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_gun_the_mod_put_away_was_not_left() {
+        let mut s = Stowed::default();
+        s.see(vec![1, 2], &[], false, 0);
+        s.not_left(2);
+        assert!(!s.see(vec![1], &[2], false, 5000) && !s.has(2));
+        s.see(vec![1, 2], &[], false, 9000);
+        assert!(s.see(vec![1], &[2], false, 12_000) && s.has(2), "the player did");
+    }
+
+    #[test]
+    fn pistols_go_to_the_top_and_submachine_guns_beside_them() {
+        let r = Room::new(vec![1, 2, 3, 50, 51], vec![10]);
+        let smg = |g: u32| g >= 50;
+        let long = Some(10);
+        assert_eq!(sort(&r, &[50, 1, 2, 10], [Some(50), Some(1), long, None], smg), Some(Sort::Top { sub: 50 }));
+        assert_eq!(sort(&r, &[50, 1, 2, 10], [Some(1), Some(2), long, None], smg), Some(Sort::Beside { pistol: 2, sub: 50 }));
+        assert_eq!(sort(&r, &[50, 1, 2, 10], [Some(1), Some(50), long, None], smg), None, "as it should be");
+        assert_eq!(sort(&r, &[1, 2, 3], [Some(1), Some(2), None, None], smg), None, "no submachine gun");
+        assert_eq!(sort(&r, &[50, 51], [Some(50), Some(51), None, None], smg), None, "no pistol");
+        assert_eq!(sort(&r, &[50, 1], [Some(50), Some(1), None, None], smg), None, "none to take the place");
+    }
+
+    #[test]
+    fn a_slot_stands_for_its_own_kind() {
+        assert_eq!([slot(0, 32767), slot(23000, 23000), slot(32767, 0), slot(0, -32768)], [Some(0), Some(1), Some(2), Some(4)]);
+        assert_eq!([slot(-23000, -23000), slot(-32768, 0), slot(-23000, 23000), slot(9000, 9000)], [Some(5), Some(6), Some(7), None]);
+        let worn = [Some(1), Some(2), None, None];
+        assert_eq!(first_gun(&[1, 2], worn, Some(2), Group::Pistols), Some(1));
+        assert_eq!(first_gun(&[50], worn, Some(2), Group::Smgs), Some(50));
+        assert_eq!(first_gun(&[1, 2], [None; 4], Some(2), Group::Pistols), Some(2));
+        assert_eq!(first_gun(&[], worn, None, Group::Smgs), None);
+    }
+
+    #[test]
+    fn the_kinds_of_guns_are_learned() {
+        let full = [Some(1), Some(2), Some(10), Some(11)];
+        let mut r = Room::default();
+        assert!(r.learn(full) && !r.learn(full));
+        assert!(!r.measure(20, f32::NAN) && !r.measure(20, 0.0));
+        assert!(r.measure(20, 0.96) && !r.measure(20, 0.17));
+        assert!(r.measure(21, 0.19));
+        assert!(r.left_out(20, full) && r.left_out(21, full) && !r.left_out(11, full) && !r.left_out(99, full));
+        assert!(!r.left_out(20, [Some(1), Some(2), None, Some(11)]), "there is room");
+        // The place the game wears it at decides.
+        assert!(r.learn([Some(1), Some(2), Some(21), Some(11)]));
+        assert_eq!(r.kinds(), &[vec![1, 2], vec![10, 11, 20, 21]]);
+    }
+
+    #[test]
+    fn the_list_goes_round() {
+        assert_eq!([next_row(0, 3, true), next_row(2, 3, true), next_row(0, 3, false), next_row(2, 3, false)], [1, 0, 2, 1]);
+        assert_eq!(next_row(0, 0, false), 0);
+    }
+
+    #[test]
+    fn lost_ammo_is_noticed() {
+        assert_eq!(ammo_lost(&[(1, 83), (2, 30), (3, 5)], &[(1, 0), (2, 29)], 1), [(1, 83, 0), (2, 30, 29)]);
+        assert_eq!(ammo_lost(&[(1, 83), (2, 30)], &[(1, 0), (2, 29)], 15), [(1, 83, 0)]);
+        assert_eq!(ammo_lost(&[(1, 83)], &[(1, 90)], 1), []);
+        assert_eq!(rounds("5875b5dc:83 x a0f6d6a7:50 1:"), [(0x5875_B5DC, 83), (0xA0F6_D6A7, 50)]);
+    }
+
+    #[test]
     fn stuck_weapons_are_freed_but_not_forever() {
         let mut c = Carry::default();
         c.see(vec![], &[7, 8], vec![7], false);
@@ -643,6 +1158,51 @@ mod tests {
     }
 
     #[test]
+    fn empty_hands_take_the_guns_off_and_the_wheel_brings_them_back() {
+        let mut b = Bare::default();
+        let all = |guns: &[u32]| Some((guns.to_vec(), true));
+        assert_eq!(b.update(all(&[7]), 0), None);
+        // Another gun came meanwhile: it starts anew.
+        assert_eq!(b.update(all(&[7, 8]), 300), None);
+        assert_eq!(b.update(all(&[7, 8]), 699), None);
+        assert_eq!(b.update(all(&[7, 8]), 700), Some(BareStep::TakeOff(vec![7, 8])));
+        b.gone = vec![7, 8];
+        assert_eq!(b.update(all(&[]), 800), None);
+        // The wheel: until they are back.
+        assert_eq!(b.update(None, 900), Some(BareStep::GiveBack(vec![7, 8])));
+        assert_eq!(b.update(None, 930), Some(BareStep::GiveBack(vec![7, 8])));
+        b.gone.clear();
+        assert_eq!(b.update(None, 960), None);
+        // The game won't have one put away: only the other goes.
+        b.off = vec![7];
+        assert_eq!(b.update(all(&[7, 8]), 1000), None);
+        assert_eq!(b.update(all(&[7, 8]), 1400), Some(BareStep::TakeOff(vec![8])));
+    }
+
+    #[test]
+    fn with_a_weapon_drawn_only_the_left_hand_stays_empty() {
+        let mut b = Bare::default();
+        assert_eq!(b.update(Some((vec![8], false)), 0), None);
+        assert_eq!(b.update(Some((vec![8], false)), 400), Some(BareStep::TakeOff(vec![8])));
+        b.gone = vec![8];
+        assert_eq!(b.update(Some((vec![], false)), 500), None, "it stays off");
+        // Fists: the rest too. A weapon again: they are worn again.
+        b.update(Some((vec![7], true)), 600);
+        assert_eq!(b.update(Some((vec![7], true)), 1000), Some(BareStep::TakeOff(vec![7])));
+        b.gone.push(7);
+        assert_eq!(b.update(Some((vec![], false)), 1100), Some(BareStep::GiveBack(vec![8, 7])));
+    }
+
+    #[test]
+    fn a_gun_put_away_is_known_as_such() {
+        for (place, owner) in [(OWNED, EQUIPPED | 3), (ON_PLAYER, 0), (IN_VEHICLE, 0), (TAKEN, 0)] {
+            assert_eq!(equipped(place, EQUIPPED | 3, owner, 3), Some(true));
+            assert_eq!(equipped(place, put_away_mark(place, 3).unwrap(), owner, 3), Some(false));
+        }
+        assert_eq!(put_away_mark(5, 3), None);
+    }
+
+    #[test]
     fn a_stow_can_be_taken_back() {
         let mut s = Stow::default();
         s.update(true, true, Some(1), 0);
@@ -660,6 +1220,54 @@ mod tests {
         assert!(s.is_away(1));
         s.update(false, false, Some(1), 24_100);
         assert!(!s.is_away(1));
+    }
+
+    #[test]
+    fn weapons_made_mine_come_back_one_by_one() {
+        let mut m = Mine::default();
+        let both = [(1, false), (2, false)];
+        // Just loaded: the game hasn't given them yet.
+        assert_eq!(m.due(9, &both, false, 0), None);
+        assert_eq!(m.due(9, &both, false, 14_000), None);
+        assert_eq!(m.due(9, &both, false, 15_000), None);
+        assert_eq!(m.due(9, &both, false, 19_000), Some(1));
+        let one = [(1, true), (2, false)];
+        assert_eq!(m.due(9, &one, false, 19_250), Some(2));
+        assert_eq!(m.due(9, &one, false, 19_500), None, "refused: not asked for all the time");
+        assert_eq!(m.due(9, &[(1, true), (2, true)], false, 20_000), None);
+        // The other character: the wait starts again.
+        assert_eq!(m.due(8, &both, false, 30_000), None);
+        assert_eq!(m.due(8, &both, false, 40_000), None);
+        // In a vehicle nothing happens.
+        assert_eq!(m.due(8, &both, true, 90_000), None);
+        assert_eq!(m.due(8, &both, false, 90_250), None);
+        assert_eq!(m.due(8, &both, false, 94_250), Some(1));
+        // Taken off the list.
+        assert_eq!(m.due(8, &[(2, true)], false, 99_000), None);
+        assert_eq!(m.each.len(), 1);
+    }
+
+    #[test]
+    fn only_guns_the_game_gave_a_place_come_back() {
+        const AK: u32 = 0x5DD5_E66D;
+        const LAIRD: u32 = 0x13A8_DC79;
+        const HAWK: u32 = 0xE685_E32F;
+        let mut p = Places::default();
+        p.see([None, None, Some(AK), Some(LAIRD)]);
+        // The AK is drawn: its place is empty for now, but still its own.
+        p.see([None, None, None, Some(LAIRD)]);
+        assert!(p.can_return(AK, &[LAIRD]));
+        // As in the log: the game had put the Hawk away because there was no place for it.
+        assert!(!p.can_return(HAWK, &[AK, LAIRD]));
+        // The player takes the Hawk instead of the AK, which must not push in again.
+        assert!(!p.can_return(AK, &[HAWK, LAIRD]));
+        p.see([None, None, Some(HAWK), Some(LAIRD)]);
+        assert!(p.can_return(HAWK, &[LAIRD]) && !p.has(AK));
+        // The same gun on the other side is still one gun.
+        p.see([None, None, None, Some(HAWK)]);
+        assert_eq!(p.hashes(), [0, 0, 0, HAWK]);
+        assert_eq!(Places::new(&p.hashes()), p);
+        assert!(!p.has(0));
     }
 
     #[test]
@@ -690,5 +1298,73 @@ mod tests {
         let all = [0xA856_495A, 0x44B3_E022, 7];
         assert_eq!(hashes(&hashes_text(&all)), all);
         assert!(hashes("").is_empty());
+    }
+
+    #[test]
+    fn only_the_strap_is_hidden_and_shown_again() {
+        let game = [0x0006_5011, 0];
+        let hidden = strap_mask(game, None, Some(19));
+        assert_eq!(hidden, [0x000E_5011, 0]);
+        // Again and again while hidden: no change.
+        assert_eq!(strap_mask(hidden, Some((19, hidden)), Some(19)), hidden);
+        assert_eq!(strap_mask(hidden, Some((19, hidden)), None), game);
+        // Other clothes: the strap is somewhere else now.
+        assert_eq!(strap_mask(hidden, Some((19, hidden)), Some(33)), [game[0], 2]);
+        // The game wrote the mask itself: its bits stay as they are.
+        let new = [0x0008_0001, 0];
+        assert_eq!(strap_mask(new, Some((19, hidden)), None), new);
+    }
+
+    #[test]
+    fn the_long_gun_slots_reach_every_long_gun() {
+        let guns = [1, 2, 9];
+        let there = [Some(1), Some(2)];
+        assert_eq!(long_guns(&guns, [None, None], None, there), there);
+        assert_eq!(long_guns(&guns, [None, None], Some(5), there), there, "a pistol in the hand");
+        assert_eq!(long_guns(&guns, [None, None], Some(9), there), [Some(1), Some(9)], "just picked up");
+        assert_eq!(long_guns(&guns, [None, Some(9)], Some(2), there), [Some(1), Some(9)]);
+        // Drawn while the wheel is still open.
+        assert_eq!(long_guns(&guns, [Some(9), None], Some(9), there), [Some(9), Some(2)]);
+        assert_eq!(long_guns(&guns, [Some(2), None], None, there), [Some(2), Some(1)], "never twice");
+        assert_eq!(long_guns(&guns, [None, Some(1)], Some(1), there), [Some(2), Some(1)], "they swap");
+        assert_eq!(long_guns(&[1], [None, None], None, [Some(1), None]), [Some(1), None]);
+    }
+
+    #[test]
+    fn each_slot_shows_a_gun_of_its_kind() {
+        let (pistols, smgs) = ([1, 2, 3], [8, 9]);
+        // The game has pistol 3 at the top and pistol 2 beside it.
+        assert_eq!(slot_gun(&pistols, None, None, Some(3), Some(2)), Some(3));
+        assert_eq!(slot_gun(&smgs, None, None, Some(2), Some(3)), Some(8), "never a pistol");
+        // The game has an SMG at the top.
+        assert_eq!(slot_gun(&pistols, None, Some(9), Some(9), Some(2)), Some(2));
+        assert_eq!(slot_gun(&smgs, None, Some(9), Some(2), Some(9)), Some(9));
+        assert_eq!(slot_gun(&pistols, Some(1), Some(2), Some(3), Some(2)), Some(1), "what was chosen");
+        assert_eq!(slot_gun(&[], None, Some(2), Some(2), Some(3)), None);
+    }
+
+    #[test]
+    fn the_gun_that_came_last_is_the_one_shown() {
+        assert_eq!(shown_last(&[], &[(1, 5)], Some((1, 5))), None);
+        assert_eq!(shown_last(&[(1, 5)], &[], None), Some((1, 5)));
+        // A second slot comes, and the first stays for a while.
+        let both = [(0, 9), (1, 5)];
+        assert_eq!(shown_last(&both, &[(1, 5)], Some((1, 5))), Some((0, 9)));
+        assert_eq!(shown_last(&both, &both, Some((0, 9))), Some((0, 9)));
+        assert_eq!(shown_last(&[(1, 5)], &both, Some((0, 9))), Some((1, 5)));
+        assert_eq!(shown_last(&[(1, 6)], &[(1, 5)], Some((1, 5))), Some((1, 6)), "another gun in the same slot");
+    }
+
+    #[test]
+    fn a_throw_is_a_tap_and_then_another() {
+        assert!(tapped(0, 90) && tapped(89, 90));
+        assert!(!tapped(90, 90) && !tapped(999, 90));
+        assert!(tapped(1000, 90) && tapped(1179, 90) && !tapped(1180, 90) && tapped(1700, 90));
+    }
+
+    #[test]
+    fn a_call_is_read_from_its_bytes() {
+        assert_eq!(calls(0x1000, [0xE8, 0xFB, 0x0F, 0, 0]), Some(0x2000));
+        assert_eq!(calls(0x1000, [0xE9, 0xFB, 0x0F, 0, 0]), None);
     }
 }
