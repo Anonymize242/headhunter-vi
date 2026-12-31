@@ -23,7 +23,7 @@ source = "git+https://gitlab.com/viper-mods-group/viper?rev=ccc29904d46075e29bb1
 
 [[package]]
 name = "viper-melee-throw-lock-on"
-version = "0.6.1"
+version = "0.6.14"
 dependencies = [
  "viper",
  "viper-rt",
